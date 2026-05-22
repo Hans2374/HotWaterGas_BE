@@ -763,6 +763,9 @@ namespace Repos.Migrations
                     b.Property<Guid>("Id")
                         .HasColumnType("uuid");
 
+                    b.Property<string>("AvatarUrl")
+                        .HasColumnType("text");
+
                     b.Property<DateTime>("CreatedAt")
                         .HasColumnType("timestamp with time zone");
 
@@ -775,11 +778,13 @@ namespace Repos.Migrations
                         .IsRequired()
                         .HasColumnType("text");
 
+                    b.Property<string>("GoogleId")
+                        .HasColumnType("text");
+
                     b.Property<bool>("IsEmailVerified")
                         .HasColumnType("boolean");
 
                     b.Property<string>("PasswordHash")
-                        .IsRequired()
                         .HasColumnType("text");
 
                     b.Property<Guid>("RoleId")
@@ -789,6 +794,8 @@ namespace Repos.Migrations
 
                     b.HasIndex(new[] { "Email" }, "IX_Users_Email")
                         .IsUnique();
+
+                    b.HasIndex(new[] { "GoogleId" }, "IX_Users_GoogleId");
 
                     b.HasIndex(new[] { "RoleId" }, "IX_Users_RoleId");
 
