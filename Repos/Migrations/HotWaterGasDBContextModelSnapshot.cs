@@ -789,6 +789,13 @@ namespace Repos.Migrations
                     b.Property<string>("PasswordHash")
                         .HasColumnType("text");
 
+                    b.Property<string>("RefreshToken")
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)");
+
+                    b.Property<DateTime?>("RefreshTokenExpiresAt")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<Guid>("RoleId")
                         .HasColumnType("uuid");
 
@@ -798,6 +805,8 @@ namespace Repos.Migrations
                         .IsUnique();
 
                     b.HasIndex(new[] { "GoogleId" }, "IX_Users_GoogleId");
+
+                    b.HasIndex(new[] { "RefreshToken" }, "IX_Users_RefreshToken");
 
                     b.HasIndex(new[] { "RoleId" }, "IX_Users_RoleId");
 
