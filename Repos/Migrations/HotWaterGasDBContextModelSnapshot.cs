@@ -501,6 +501,45 @@ namespace Repos.Migrations
                     b.ToTable("ProductTags");
                 });
 
+            modelBuilder.Entity("Repos.Models.Developers", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("timestamp with time zone")
+                        .HasDefaultValueSql("NOW()");
+
+                    b.Property<string>("Description")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("LogoUrl")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("Slug")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<DateTime>("UpdatedAt")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("timestamp with time zone")
+                        .HasDefaultValueSql("NOW()");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex(new[] { "Slug" }, "IX_Developers_Slug")
+                        .IsUnique();
+
+                    b.ToTable("Developers");
+                });
+
             modelBuilder.Entity("Repos.Models.Products", b =>
                 {
                     b.Property<Guid>("Id")
@@ -512,6 +551,9 @@ namespace Repos.Migrations
                     b.Property<string>("Description")
                         .IsRequired()
                         .HasColumnType("text");
+
+                    b.Property<Guid?>("DeveloperId")
+                        .HasColumnType("uuid");
 
                     b.Property<Guid?>("DiscountId")
                         .HasColumnType("uuid");
@@ -530,6 +572,9 @@ namespace Repos.Migrations
 
                     b.Property<decimal>("Price")
                         .HasColumnType("decimal(18, 2)");
+
+                    b.Property<Guid?>("PublisherId")
+                        .HasColumnType("uuid");
 
                     b.Property<string>("ShortDescription")
                         .IsRequired()
@@ -551,16 +596,59 @@ namespace Repos.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex(new[] { "DeveloperId" }, "IX_Products_DeveloperId");
+
                     b.HasIndex(new[] { "DiscountId" }, "IX_Products_DiscountId");
 
                     b.HasIndex(new[] { "Name" }, "IX_Products_Name");
 
                     b.HasIndex(new[] { "Price" }, "IX_Products_Price");
 
+                    b.HasIndex(new[] { "PublisherId" }, "IX_Products_PublisherId");
+
                     b.HasIndex(new[] { "Slug" }, "IX_Products_Slug")
                         .IsUnique();
 
                     b.ToTable("Products");
+                });
+
+            modelBuilder.Entity("Repos.Models.Publishers", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("timestamp with time zone")
+                        .HasDefaultValueSql("NOW()");
+
+                    b.Property<string>("Description")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("LogoUrl")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("Slug")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<DateTime>("UpdatedAt")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("timestamp with time zone")
+                        .HasDefaultValueSql("NOW()");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex(new[] { "Slug" }, "IX_Publishers_Slug")
+                        .IsUnique();
+
+                    b.ToTable("Publishers");
                 });
 
             modelBuilder.Entity("Repos.Models.RefreshTokens", b =>
@@ -1026,12 +1114,26 @@ namespace Repos.Migrations
 
             modelBuilder.Entity("Repos.Models.Products", b =>
                 {
+                    b.HasOne("Repos.Models.Developers", "Developer")
+                        .WithMany("Products")
+                        .HasForeignKey("DeveloperId")
+                        .OnDelete(DeleteBehavior.SetNull);
+
                     b.HasOne("Repos.Models.Discounts", "Discount")
                         .WithMany("Products")
                         .HasForeignKey("DiscountId")
                         .OnDelete(DeleteBehavior.SetNull);
 
+                    b.HasOne("Repos.Models.Publishers", "Publisher")
+                        .WithMany("Products")
+                        .HasForeignKey("PublisherId")
+                        .OnDelete(DeleteBehavior.SetNull);
+
+                    b.Navigation("Developer");
+
                     b.Navigation("Discount");
+
+                    b.Navigation("Publisher");
                 });
 
             modelBuilder.Entity("Repos.Models.RefreshTokens", b =>
@@ -1137,6 +1239,11 @@ namespace Repos.Migrations
                     b.Navigation("Products");
                 });
 
+            modelBuilder.Entity("Repos.Models.Developers", b =>
+                {
+                    b.Navigation("Products");
+                });
+
             modelBuilder.Entity("Repos.Models.Orders", b =>
                 {
                     b.Navigation("OrderItems");
@@ -1150,6 +1257,10 @@ namespace Repos.Migrations
                 {
                     b.Navigation("CartItems");
 
+                    b.Navigation("Developer");
+
+                    b.Navigation("Discount");
+
                     b.Navigation("OrderItems");
 
                     b.Navigation("ProductImages");
@@ -1158,11 +1269,18 @@ namespace Repos.Migrations
 
                     b.Navigation("ProductSystemRequirements");
 
+                    b.Navigation("Publisher");
+
                     b.Navigation("Reviews");
 
                     b.Navigation("SteamKeys");
 
                     b.Navigation("WishlistItems");
+                });
+
+            modelBuilder.Entity("Repos.Models.Publishers", b =>
+                {
+                    b.Navigation("Products");
                 });
 
             modelBuilder.Entity("Repos.Models.Roles", b =>
