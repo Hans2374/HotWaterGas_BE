@@ -576,12 +576,6 @@ namespace Repos.Migrations
                     b.Property<Guid?>("PublisherId")
                         .HasColumnType("uuid");
 
-                    b.Property<string>("ShortDescription")
-                        .IsRequired()
-                        .ValueGeneratedOnAdd()
-                        .HasColumnType("text")
-                        .HasDefaultValue("");
-
                     b.Property<string>("Slug")
                         .IsRequired()
                         .ValueGeneratedOnAdd()
