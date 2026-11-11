@@ -1,0 +1,404 @@
+using System.IdentityModel.Tokens.Jwt;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Security.Claims;
+using System.Text;
+using HotWaterGas_BE.Config;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.IdentityModel.Tokens;
+
+namespace HotWaterGas_BE.Tests;
+
+/// <summary>
+/// End-to-end regression tests for the JWT bearer challenge pipeline.
+/// </summary>
+/// <remarks>
+/// <para>
+/// These tests boot a <em>real</em> in-process Kestrel host that uses the production
+/// <c>JwtSetupExtensions.AddJwtAuthentication</c> wiring — the very same
+/// <c>OnAuthenticationFailed</c> and <c>OnChallenge</c> handlers that run in the
+/// deployed application — and then talk to it over real HTTP on the loopback
+/// interface.
+/// </para>
+/// <para>
+/// A real host is used deliberately. The regression being locked down is a
+/// <em>transport-level</em> symptom, not just a wrong status code: when an expired
+/// token reaches <c>OnAuthenticationFailed</c>, that handler writes the JSON error body,
+/// which starts the response. The challenge that follows must therefore be marked as
+/// <em>handled</em>. Otherwise the default challenge handler tries to assign
+/// <c>Response.StatusCode</c> on a response that has already started, Kestrel throws
+/// "StatusCode cannot be set because the response has already started.", and the client
+/// observes a dropped connection instead of the 401 that was already written.
+/// </para>
+/// <para>
+/// Driving the real server reproduces both halves of that behaviour: the status code
+/// and the JSON body. A stubbed HTTP context could only ever assert the status code.
+/// </para>
+/// <para>
+/// The host binds an ephemeral port on 127.0.0.1 only. No external network, no
+/// database, and no other service is contacted.
+/// </para>
+/// </remarks>
+public static class JwtChallengeTests
+{
+    private const string JwtKey = "stage-f-jwt-regression-test-signing-key-0123456789abcdefghijklmnop";
+    private const string Issuer = "HotWaterGas";
+    private const string Audience = "HotWaterGasClient";
+
+    /// <summary>
+    /// The registration hook for every test in this file.
+    /// </summary>
+    public static void Register()
+    {
+        TestRunner.Test(
+            "JWT challenge",
+            "an expired token yields a 401 JSON body and the connection is not dropped",
+            async () =>
+            {
+                await using var server = await JwtServer.StartAsync();
+                using var client = server.CreateClient();
+
+                client.DefaultRequestHeaders.Authorization =
+                    new AuthenticationHeaderValue("Bearer", server.CreateExpiredToken());
+
+                using var response = await client.GetAsync("/api/protected");
+                string body = await response.Content.ReadAsStringAsync();
+
+                // The client must receive the 401 that was written before the
+                // challenge — not a dropped connection and not a 500.
+                Assert.Equal(401, (int)response.StatusCode, "the response is a clean 401");
+                Assert.Contains(body, "TOKEN_EXPIRED", "the expired-token error code is returned");
+                Assert.Contains(body, "Session expired", "the human-readable message is returned");
+            });
+
+        TestRunner.Test(
+            "JWT challenge",
+            "a tampered token yields INVALID_TOKEN and the connection is not dropped",
+            async () =>
+            {
+                await using var server = await JwtServer.StartAsync();
+                using var client = server.CreateClient();
+
+                client.DefaultRequestHeaders.Authorization =
+                    new AuthenticationHeaderValue("Bearer", server.CreateTamperedToken());
+
+                using var response = await client.GetAsync("/api/protected");
+                string body = await response.Content.ReadAsStringAsync();
+
+                Assert.Equal(401, (int)response.StatusCode, "the response is a clean 401");
+                Assert.Contains(body, "INVALID_TOKEN", "the invalid-token error code is returned");
+            });
+
+        TestRunner.Test(
+            "JWT challenge",
+            "a request without an Authorization header yields AUTH_REQUIRED",
+            async () =>
+            {
+                await using var server = await JwtServer.StartAsync();
+                using var client = server.CreateClient();
+
+                using var response = await client.GetAsync("/api/protected");
+                string body = await response.Content.ReadAsStringAsync();
+
+                Assert.Equal(401, (int)response.StatusCode, "the response is a clean 401");
+                Assert.Contains(body, "AUTH_REQUIRED", "the missing-credentials error code is returned");
+            });
+
+        TestRunner.Test(
+            "JWT challenge",
+            "a valid token reaches the protected endpoint",
+            async () =>
+            {
+                await using var server = await JwtServer.StartAsync();
+                using var client = server.CreateClient();
+
+                client.DefaultRequestHeaders.Authorization =
+                    new AuthenticationHeaderValue("Bearer", server.CreateValidToken());
+
+                using var response = await client.GetAsync("/api/protected");
+                string body = await response.Content.ReadAsStringAsync();
+
+                Assert.Equal(200, (int)response.StatusCode, "the request is authorized");
+                Assert.Contains(body, "protected-endpoint-reached", "the endpoint was reached");
+            });
+    }
+
+    /// <summary>
+    /// A minimal host that wires the production JWT authentication and exposes one
+    /// protected endpoint.
+    /// </summary>
+    private sealed class JwtServer : IAsyncDisposable
+    {
+        private readonly WebApplication _app;
+
+        private JwtServer(WebApplication app, string baseAddress)
+        {
+            _app = app;
+            BaseAddress = baseAddress;
+        }
+
+        /// <summary>The root address of the running host.</summary>
+        public string BaseAddress { get; }
+
+        /// <summary>Boot the host on an ephemeral loopback port.</summary>
+        public static async Task<JwtServer> StartAsync()
+        {
+            // ── Explicit test-only configuration ─────────────────────────────────
+            //
+            // The host must never see the real production configuration.
+            //
+            // There are two distinct configuration containers in ASP.NET Core,
+            // and they must not be conflated:
+            //
+            //   * APPLICATION configuration — builder.Configuration (and, after
+            //     Build(), app.Configuration; they are the same instance). This
+            //     is where ConnectionStrings, Cloudinary and Jwt:* live.
+            //     WebApplication.CreateBuilder() populates it with JSON config
+            //     files, user secrets (development only), environment variables
+            //     and command-line arguments. Below, all of those sources are
+            //     cleared and exactly one in-memory source is installed, so the
+            //     application configuration contains nothing but the test-only
+            //     Jwt:* settings.
+            //
+            //   * HOST configuration — the separate IHost.Configuration
+            //     container. It is populated from ASPNETCORE_-prefixed and
+            //     DOTNET_-prefixed environment variables and from the command
+            //     line. builder.Configuration.Sources.Clear() does NOT clear it.
+            //
+            // The host container is not cleared, and that is safe: it carries
+            // host plumbing (Kestrel, logging, diagnostics), not application
+            // settings. It cannot introduce a connection string, a credential
+            // or a signing key into the application configuration, and it cannot
+            // override the explicit environment name or the test signing key
+            // below. Both facts are verified by the environment-variable
+            // injection experiments recorded in README.md.
+            //
+            // Together with the test project's build (which does not copy the
+            // web project's appsettings*.json into this output directory), the
+            // host cannot read a database connection string, a Cloudinary
+            // credential, or the live JWT signing key.
+            var builder = WebApplication.CreateBuilder(new WebApplicationOptions
+            {
+                EnvironmentName = "Testing",
+                ContentRootPath = AppContext.BaseDirectory,
+            });
+
+            // Silence the host's own logging so the test output stays readable,
+            // but keep the authentication events available at warning level.
+            builder.Logging.ClearProviders();
+            builder.Logging.SetMinimumLevel(LogLevel.Warning);
+
+            builder.WebHost.ConfigureKestrel(options =>
+            {
+                // Port 0 lets the OS pick a free port; loopback only.
+                options.Listen(IPAddress.Loopback, 0);
+            });
+
+            // Clear the APPLICATION configuration sources that
+            // WebApplication.CreateBuilder() installed (JSON files, user
+            // secrets, environment variables, command line) and install the
+            // test-only source as the only one.
+            //
+            // This clears the application configuration container only. The
+            // separate host configuration container is not touched — see the
+            // comment above.
+            builder.Configuration.Sources.Clear();
+            builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Jwt:Key"] = JwtKey,
+                ["Jwt:Issuer"] = Issuer,
+                ["Jwt:Audience"] = Audience,
+                ["Jwt:AccessTokenExpiryMinutes"] = "60",
+            });
+
+            // The production wiring — this is where OnAuthenticationFailed and
+            // OnChallenge are installed. Nothing is re-implemented here.
+            builder.Services.AddJwtAuthentication(builder.Configuration);
+
+            var app = builder.Build();
+
+            // ── Isolation guard ──────────────────────────────────────────────────
+            // If a future change lets real configuration reach the host again,
+            // this fails loudly instead of silently testing against production
+            // credentials.
+            Assert.Equal(
+                "Testing",
+                app.Environment.EnvironmentName,
+                "the test host runs in the Testing environment, never in Development");
+
+            AssertNoProductionConfiguration(app.Configuration);
+
+            app.UseAuthentication();
+            app.UseAuthorization();
+
+            app.MapGet("/api/protected", () => "protected-endpoint-reached")
+               .RequireAuthorization();
+
+            await app.StartAsync();
+
+            var addresses = app.Services.GetRequiredService<IServer>()
+                                 .Features.Get<IServerAddressesFeature>()?.Addresses
+                             ?? Array.Empty<string>();
+
+            if (addresses.Count == 0)
+            {
+                throw new InvalidOperationException("The test host did not report a bound address.");
+            }
+
+            string bound = addresses.First();
+
+            return new JwtServer(app, bound.TrimEnd('/'));
+        }
+
+        /// <summary>Create an HTTP client bound to the running host.</summary>
+        public HttpClient CreateClient() => new()
+        {
+            BaseAddress = new Uri(BaseAddress),
+            Timeout = TimeSpan.FromSeconds(30)
+        };
+
+        /// <summary>Create a token that expired well beyond the configured clock skew.</summary>
+        public string CreateExpiredToken() =>
+            CreateToken(notBefore: DateTime.UtcNow.AddHours(-3), expires: DateTime.UtcNow.AddHours(-2));
+
+        /// <summary>Create a token that is currently valid.</summary>
+        public string CreateValidToken() =>
+            CreateToken(notBefore: DateTime.UtcNow.AddMinutes(-5), expires: DateTime.UtcNow.AddHours(1));
+
+        /// <summary>
+        /// Create a structurally valid token whose signature does not match the
+        /// configured key.
+        /// </summary>
+        public string CreateTamperedToken()
+        {
+            var handler = new JwtSecurityTokenHandler();
+            var readToken = handler.ReadJwtToken(CreateValidToken());
+
+            var foreignKey = new SymmetricSecurityKey(
+                Encoding.UTF8.GetBytes("a-completely-different-signing-key-0123456789abcdefghijkl"));
+            var descriptor = new SecurityTokenDescriptor
+            {
+                Subject = new ClaimsIdentity(readToken.Claims),
+                Issuer = Issuer,
+                Audience = Audience,
+                Expires = DateTime.UtcNow.AddHours(1),
+                NotBefore = DateTime.UtcNow.AddMinutes(-1),
+                SigningCredentials = new SigningCredentials(foreignKey, SecurityAlgorithms.HmacSha256)
+            };
+
+            return handler.WriteToken(handler.CreateToken(descriptor));
+        }
+
+        private static string CreateToken(DateTime notBefore, DateTime expires)
+        {
+            var handler = new JwtSecurityTokenHandler();
+            var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(JwtKey));
+
+            var descriptor = new SecurityTokenDescriptor
+            {
+                Subject = new ClaimsIdentity(new[]
+                {
+                    new Claim(ClaimTypes.NameIdentifier, "jwt-challenge-regression-user"),
+                    new Claim(ClaimTypes.Role, "Admin"),
+                }),
+                Issuer = Issuer,
+                Audience = Audience,
+                Expires = expires,
+                NotBefore = notBefore,
+                SigningCredentials = new SigningCredentials(key, SecurityAlgorithms.HmacSha256)
+            };
+
+            return handler.WriteToken(handler.CreateToken(descriptor));
+        }
+
+        /// <summary>
+        /// Fail loudly if the test host can see any real operational configuration.
+        /// </summary>
+        /// <remarks>
+        /// The host is meant to run on a single in-memory source that holds nothing
+        /// but the test JWT settings. If a database connection string, a Cloudinary
+        /// credential, or anything else operational shows up here, the isolation has
+        /// regressed — and the tests must not silently pass against production
+        /// credentials.
+        ///
+        /// Only the *keys* are reported, never the values, so nothing sensitive can
+        /// leak into the test output through this assertion.
+        /// </remarks>
+        private static void AssertNoProductionConfiguration(IConfiguration configuration)
+        {
+            var keys = configuration.AsEnumerable()
+                .Select(entry => entry.Key)
+                .Where(key => !string.IsNullOrEmpty(key))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(key => key, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            Assert.True(
+                keys.All(key => !key.StartsWith("ConnectionStrings", StringComparison.OrdinalIgnoreCase)),
+                "the test host must not see a database connection string");
+
+            Assert.True(
+                keys.All(key => !key.StartsWith("Cloudinary", StringComparison.OrdinalIgnoreCase)),
+                "the test host must not see Cloudinary credentials");
+
+            Assert.True(
+                keys.All(key => !key.StartsWith("Authentication:Google", StringComparison.OrdinalIgnoreCase)),
+                "the test host must not see the Google OAuth credentials");
+
+            // A negative-only check would pass vacuously if the configuration were
+            // empty. These positive assertions prove the enumeration actually sees
+            // the test-only source — so the negative checks above are meaningful.
+            Assert.True(
+                keys.Contains("Jwt:Key"),
+                "the test-only JWT configuration is present (the key enumeration works)");
+            Assert.True(
+                keys.Contains("Jwt:Issuer"),
+                "the test-only JWT configuration is present (the key enumeration works)");
+
+            // The JWT signing key must be the dedicated test key.
+            Assert.Equal(
+                JwtKey,
+                configuration["Jwt:Key"],
+                "the test host signs and validates with the dedicated test key");
+
+            // The strictest form of the check: the APPLICATION configuration
+            // must contain nothing beyond the test-only JWT settings. Anything
+            // else — a connection string, a Cloudinary credential, a
+            // configuration file section, an application-level environment
+            // variable that leaked in — is rejected outright.
+            //
+            // Scope: this asserts on app.Configuration, i.e. the application
+            // configuration container. It says nothing about the separate host
+            // configuration container, which is not enumerated here; the
+            // host container cannot contribute application settings anyway.
+            //
+            // The bare "Jwt" key is the section node itself; it carries no
+            // value of its own, so it is allowed alongside "Jwt:*".
+            //
+            // Only the offending KEY names are reported, never their values.
+            var unexpected = keys
+                .Where(key => !key.StartsWith("Jwt:", StringComparison.OrdinalIgnoreCase))
+                .Where(key => !string.Equals(key, "Jwt", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+
+            Assert.Equal(
+                0,
+                unexpected.Count,
+                "the test host must see only the test-only Jwt:* settings; unexpected keys: "
+                    + string.Join(", ", unexpected));
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await _app.StopAsync();
+            await _app.DisposeAsync();
+        }
+    }
+}

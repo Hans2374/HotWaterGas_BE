@@ -89,6 +89,28 @@ builder.Services.AddCors(options =>
 
 builder.Services.AddControllers();
 builder.Services.AddHttpContextAccessor();
+// ── AI Service Integrations ─────────────────────────────────────────────
+// The HotWaterGas_AI Python service integrations: the AI description
+// generation and the Steam Store Search.
+//
+// The shared AI service connection is consolidated into ONE neutral options
+// model, ProductAiDescriptionOptions, bound to the canonical "Ai:Service"
+// section (Ai__Service__* environment variables). It is bound EXACTLY
+// ONCE: the description generation path and the Steam Store Search talk to
+// the SAME Python service and therefore to the SAME credential, so they share
+// that one binding for the base URL and the internal token.
+//
+// The resolution is deterministic and resolved PER SETTING, implemented in
+// exactly one place: ProductAiDescriptionOptionsSetup. The canonical
+// "Ai:Service" section wins. The legacy "Ai:DescriptionV3" and
+// "Ai:DescriptionV2" sections are consulted as fallbacks, so a deployment
+// that has not migrated yet keeps working unchanged.
+//
+// The Steam-specific settings (its enable switch and its bounded timeout)
+// stay in their own "Ai:SteamSearch" section.
+//
+// See AI_CONFIGURATION_MIGRATION.md for the migration procedure.
+builder.Services.AddAiServices(builder.Configuration);
 
 // ── DataProtection Configuration ──────────────────────────────────────────────────
 // Required for OAuth correlation cookies to persist across app restarts
