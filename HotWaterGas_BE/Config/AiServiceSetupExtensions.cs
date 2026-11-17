@@ -76,7 +76,7 @@ public static class AiServiceSetupExtensions
         // ── The AI description generation ────────────────────────────
         // The current implementation. It reads the SHARED connection from
         // the canonical "Ai:Service" binding above.
-        services.AddHttpClient<IProductAiDescriptionService, ProductAiDescriptionService>(
+        services.AddHttpClient<IProductAiDescriptionGenerator, ProductAiDescriptionService>(
             (serviceProvider, httpClient) =>
             {
                 var options = serviceProvider

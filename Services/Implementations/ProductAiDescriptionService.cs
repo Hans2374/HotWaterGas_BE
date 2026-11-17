@@ -68,7 +68,7 @@ namespace Services.Implementations;
 ///     returned for human review.</item>
 /// </list>
 /// </remarks>
-public class ProductAiDescriptionService : IProductAiDescriptionService
+public class ProductAiDescriptionService : IProductAiDescriptionGenerator
 {
     /// <summary>
     /// Canned, sanitised messages for every public-facing error path.
@@ -181,7 +181,7 @@ public class ProductAiDescriptionService : IProductAiDescriptionService
         {
             _logger.LogInformation(
                 "[ProductAi.Generate] Skipped: feature disabled.");
-            throw new ApiException(PublicStatus.ServiceUnavailable, SanitisedMessages.FeatureDisabled);
+            throw Failure(TransportFailureKind.FeatureDisabled);
         }
 
         // ── 2. Required configuration ──────────────────────────────────
@@ -197,7 +197,7 @@ public class ProductAiDescriptionService : IProductAiDescriptionService
         {
             _logger.LogWarning(
                 "[ProductAi.Generate] Upstream error. Reason=invalid_base_url");
-            throw new ApiException(PublicStatus.ServiceUnavailable, SanitisedMessages.NotConfigured);
+            throw Failure(TransportFailureKind.NotConfigured);
         }
 
         var token = EffectiveInternalToken();
@@ -205,7 +205,7 @@ public class ProductAiDescriptionService : IProductAiDescriptionService
         {
             _logger.LogWarning(
                 "[ProductAi.Generate] Upstream error. Reason=missing_internal_token");
-            throw new ApiException(PublicStatus.ServiceUnavailable, SanitisedMessages.NotConfigured);
+            throw Failure(TransportFailureKind.NotConfigured);
         }
 
         // ── 3. Request validation ──────────────────────────────────────
@@ -223,7 +223,7 @@ public class ProductAiDescriptionService : IProductAiDescriptionService
                 "[ProductAi.Generate] Request rejected. Reason=request_too_large "
                 + "RequestBytes={RequestBytes} Limit={Limit}",
                 requestBytes, AiLimits.MaxRequestBytes);
-            throw new ApiException(PublicStatus.PayloadTooLarge, SanitisedMessages.UpstreamRequestTooLarge);
+            throw Failure(TransportFailureKind.RequestTooLarge);
         }
 
         // ── 4. Build the request ───────────────────────────────────────
@@ -308,7 +308,7 @@ public class ProductAiDescriptionService : IProductAiDescriptionService
 
                 _logger.LogWarning(
                     "[ProductAi.Generate] Upstream call timed out. Url={Url}", url);
-                throw new ApiException(PublicStatus.GatewayTimeout, SanitisedMessages.UpstreamTimeout);
+                throw Failure(TransportFailureKind.Timeout);
             }
 
             response = await sendTask;
@@ -324,7 +324,7 @@ public class ProductAiDescriptionService : IProductAiDescriptionService
             // The client's own timeout, or our linked timeout, fired.
             _logger.LogWarning(
                 "[ProductAi.Generate] Upstream call timed out. Url={Url}", url);
-            throw new ApiException(PublicStatus.GatewayTimeout, SanitisedMessages.UpstreamTimeout);
+            throw Failure(TransportFailureKind.Timeout);
         }
         catch (HttpRequestException ex)
         {
@@ -333,7 +333,7 @@ public class ProductAiDescriptionService : IProductAiDescriptionService
             // host names and ports.
             _logger.LogWarning(ex,
                 "[ProductAi.Generate] Connection failure. Url={Url}", url);
-            throw new ApiException(PublicStatus.ServiceUnavailable, SanitisedMessages.UpstreamUnreachable);
+            throw Failure(TransportFailureKind.ConnectionFailure);
         }
 
         // Read the body once; do not log it.
@@ -348,7 +348,7 @@ public class ProductAiDescriptionService : IProductAiDescriptionService
                 "[ProductAi.Generate] Failed to read upstream response. Url={Url} Status={Status}",
                 url, (int)response.StatusCode);
             response.Dispose();
-            throw new ApiException(PublicStatus.BadGateway, SanitisedMessages.UpstreamUnavailable);
+            throw Failure(TransportFailureKind.ResponseUnreadable);
         }
 
         // ── 6. Success ─────────────────────────────────────────────────
@@ -366,7 +366,7 @@ public class ProductAiDescriptionService : IProductAiDescriptionService
                         + "Url={Url} Status={Status}",
                         url, (int)response.StatusCode);
                     response.Dispose();
-                    throw new ApiException(PublicStatus.BadGateway, SanitisedMessages.UpstreamInvalid);
+                    throw Failure(TransportFailureKind.InvalidResponse);
                 }
 
                 _logger.LogInformation(
@@ -391,7 +391,7 @@ public class ProductAiDescriptionService : IProductAiDescriptionService
                     "[ProductAi.Generate] Upstream returned malformed JSON. Url={Url} Status={Status}",
                     url, (int)response.StatusCode);
                 response.Dispose();
-                throw new ApiException(PublicStatus.BadGateway, SanitisedMessages.UpstreamInvalid);
+                throw Failure(TransportFailureKind.InvalidResponse);
             }
         }
 
@@ -399,14 +399,59 @@ public class ProductAiDescriptionService : IProductAiDescriptionService
         // The Python envelope is parsed only to classify the failure; the
         // original message is NEVER echoed back to the caller.
         var status = (int)response.StatusCode;
-        var (code, message) = MapPythonError(status, responseBody);
+        var failure = AiUpstreamFailureClassifier.ClassifyFromBody(status, responseBody);
 
         _logger.LogWarning(
-            "[ProductAi.Generate] Upstream error. Url={Url} Status={Status} Code={Code}",
-            url, status, code);
+            "[ProductAi.Generate] Upstream error. Url={Url} Status={Status} Code={Code} Retryable={Retryable}",
+            url, status, failure.ErrorCode, failure.IsRetryable);
         response.Dispose();
-        throw new ApiException(code, message);
+
+        // The status and the message are byte-identical to the historical
+        // mapping. Only the job-level classification is added, so the
+        // public HTTP behaviour is unchanged while the worker gains the
+        // retryable flag it needs.
+        throw new ApiException(failure.Status, failure.Message, failure.ErrorCode, failure.IsRetryable);
     }
+
+    /// <summary>
+    /// Builds a failure from a transport-level classification.
+    /// </summary>
+    /// <param name="kind">Which transport-level failure was observed.</param>
+    /// <returns>The failure, carrying its status, message, error code and
+    /// retryable flag.</returns>
+    /// <remarks>
+    /// The status and the message come from the classifier, so the public
+    /// HTTP surface is identical to the historical mapping. The error code
+    /// and the retryable flag are additional: they are what lets the
+    /// asynchronous worker decide whether the failed job may be retried.
+    /// </remarks>
+    private static ApiException Failure(TransportFailureKind kind)
+    {
+        var failure = AiUpstreamFailureClassifier.ClassifyTransportFailure(kind);
+
+        return new ApiException(
+            failure.Status,
+            failure.Message,
+            failure.ErrorCode,
+            failure.IsRetryable);
+    }
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// This is the reusable, HTTP-free classification helper. It performs
+    /// no I/O: the caller supplies the status and the envelope's code
+    /// that it has already observed, and receives the stable job error
+    /// code and the explicit retryable flag.
+    /// <para>
+    /// The worker uses it to classify a failure it observed itself — a
+    /// transport failure, for example — identically to one the upstream
+    /// reported in its error envelope. The classification logic lives in
+    /// exactly one place, <see cref="AiUpstreamFailureClassifier"/>, so
+    /// the two paths cannot drift apart.
+    /// </para>
+    /// </remarks>
+    public AiUpstreamFailure ClassifyFailure(int status, string? envelopeCode) =>
+        AiUpstreamFailureClassifier.ClassifyFromCode(status, envelopeCode);
 
     /// <summary>
     /// The base URL actually used.
@@ -473,18 +518,18 @@ public class ProductAiDescriptionService : IProductAiDescriptionService
     {
         if (string.IsNullOrWhiteSpace(request.ProductName))
         {
-            throw new ApiException(PublicStatus.BadRequest, SanitisedMessages.InvalidRequest);
+            throw Failure(TransportFailureKind.InvalidRequest);
         }
 
         if (request.ProductName.Length > AiLimits.MaxProductNameLength)
         {
-            throw new ApiException(PublicStatus.BadRequest, SanitisedMessages.InvalidRequest);
+            throw Failure(TransportFailureKind.InvalidRequest);
         }
 
         if (request.SteamAppId is int appId
             && (appId < AiLimits.MinSteamAppId || appId > AiLimits.MaxSteamAppId))
         {
-            throw new ApiException(PublicStatus.BadRequest, SanitisedMessages.InvalidRequest);
+            throw Failure(TransportFailureKind.InvalidRequest);
         }
     }
 
@@ -511,131 +556,5 @@ public class ProductAiDescriptionService : IProductAiDescriptionService
         }
 
         return true;
-    }
-
-    /// <summary>
-    /// Map a documented Python failure mode to a .NET (code, message)
-    /// pair. The Python envelope's <c>code</c> is read for logging
-    /// only — the public message is always taken from
-    /// <see cref="SanitisedMessages"/>.
-    /// </summary>
-    private static (int status, string message) MapPythonError(
-        int status,
-        string responseBody)
-    {
-        // Best-effort parse. We never throw on a malformed envelope;
-        // a malformed envelope just means we treat the response as
-        // a generic upstream failure.
-        string? envelopeCode = null;
-        if (!string.IsNullOrWhiteSpace(responseBody))
-        {
-            try
-            {
-                var envelope = JsonSerializer.Deserialize<AiErrorEnvelope>(
-                    responseBody, JsonOptions);
-                envelopeCode = envelope?.Code;
-            }
-            catch (JsonException)
-            {
-                // Ignore: fall through to the default mapping.
-            }
-        }
-
-        // 404 — Steam answered "no such app", or the app published no
-        // description. The admin can act on this directly: the App ID is
-        // wrong, or the game has no store description to translate.
-        if (status == (int)HttpStatusCode.NotFound)
-        {
-            return (PublicStatus.NotFound, SanitisedMessages.UpstreamRetrievalFailed);
-        }
-
-        // 409 — the supplied Steam App ID identifies a different game than
-        // the product named. The admin can act on this directly, so it is
-        // passed through unchanged rather than flattened.
-        if (status == (int)HttpStatusCode.Conflict)
-        {
-            return (PublicStatus.Conflict, SanitisedMessages.UpstreamIdentityMismatch);
-        }
-
-        // 413 — the request or the assembled provider input exceeds the
-        // upstream size limit. The admin must shorten the input, so the
-        // status is passed through unchanged.
-        if (status == (int)HttpStatusCode.RequestEntityTooLarge)
-        {
-            return (PublicStatus.PayloadTooLarge, SanitisedMessages.UpstreamRequestTooLarge);
-        }
-
-        // 401 — Python rejects the token. This is a server-side
-        // misconfiguration; the .NET caller did nothing wrong. 502.
-        if (status == (int)HttpStatusCode.Unauthorized)
-        {
-            _ = envelopeCode; // referenced for symmetry; the code is logged by the caller
-            return (PublicStatus.BadGateway, SanitisedMessages.NotConfigured);
-        }
-
-        // 422 — Python validation rejected the payload. Surface as
-        // 400 to the admin so they can fix the form. (422 is also
-        // valid; 400 matches the existing admin product validation
-        // pattern in this codebase.)
-        if (status == (int)HttpStatusCode.UnprocessableEntity)
-        {
-            return (PublicStatus.BadRequest, SanitisedMessages.InvalidRequest);
-        }
-
-        // 429 — upstream rate limit. Mapped to 503 so the admin can
-        // safely retry.
-        if (status == (int)HttpStatusCode.TooManyRequests)
-        {
-            return (PublicStatus.ServiceUnavailable, SanitisedMessages.UpstreamRateLimited);
-        }
-
-        // 500 — Python's internal_token_not_configured.
-        if (status == (int)HttpStatusCode.InternalServerError)
-        {
-            return (PublicStatus.BadGateway, SanitisedMessages.NotConfigured);
-        }
-
-        // 502 — provider_* / invalid_provider_output / steam_unavailable.
-        //
-        // The endpoint's Steam retrieval is **required**: without an
-        // App ID there is no English source to translate. A Steam
-        // *transport* failure therefore arrives as a 502 with the
-        // `steam_unavailable` code. That is an upstream failure, not a
-        // missing resource, so it stays a 502: the Steam store could not
-        // be reached or answered unusably, and the call may succeed on a
-        // retry. Reporting it as 404 would tell the admin that the app
-        // does not exist, which is a different diagnosis and a different
-        // action.
-        //
-        // The genuinely-missing case is `steam_not_found`, which Python
-        // raises as HTTP 404 and which the 404 branch above already
-        // maps to a 404. The code is still checked here as a defensive
-        // measure: a misbehaving upstream that reported a missing app
-        // with a 502 would still be treated as "not found", because the
-        // code is the more specific signal.
-        if (status == (int)HttpStatusCode.BadGateway)
-        {
-            if (envelopeCode == "steam_not_found")
-            {
-                return (PublicStatus.NotFound, SanitisedMessages.UpstreamRetrievalFailed);
-            }
-
-            return (PublicStatus.BadGateway, SanitisedMessages.UpstreamUnavailable);
-        }
-
-        // 503 — generation_disabled or provider_not_configured.
-        if (status == (int)HttpStatusCode.ServiceUnavailable)
-        {
-            return (PublicStatus.ServiceUnavailable, SanitisedMessages.NotConfigured);
-        }
-
-        // 504 — provider_timeout.
-        if (status == (int)HttpStatusCode.GatewayTimeout)
-        {
-            return (PublicStatus.GatewayTimeout, SanitisedMessages.UpstreamTimeout);
-        }
-
-        // Anything else: treat as upstream unavailability.
-        return (PublicStatus.BadGateway, SanitisedMessages.UpstreamUnavailable);
     }
 }

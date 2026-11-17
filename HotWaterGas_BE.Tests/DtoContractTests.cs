@@ -297,6 +297,40 @@ public static class DtoContractTests
             Assert.Equal("source_block_dropped", AiWarningCodes.SourceBlockDropped, "source_block_dropped");
             Assert.Equal("description_over_ceiling", AiWarningCodes.DescriptionOverCeiling,
                 "description_over_ceiling");
+            Assert.Equal("output_language_unverified", AiWarningCodes.OutputLanguageUnverified,
+                "output_language_unverified");
+            Assert.Equal("output_repetition_detected", AiWarningCodes.OutputRepetitionDetected,
+                "output_repetition_detected");
+        });
+
+        TestRunner.Test(Suite, "The advisory output-quality warning codes round-trip", () =>
+        {
+            // The two P2-2 codes are advisory: the .NET layer passes them
+            // through verbatim, exactly as it does the source-side codes.
+            const string json = """
+            {
+              "schema_version": "3",
+              "description": { "text": "Mo ta.", "language": "vi", "word_count": 2 },
+              "warnings": [
+                { "code": "output_language_unverified", "severity": "warning", "message": "m", "field_path": "description" },
+                { "code": "output_repetition_detected", "severity": "warning", "message": "m", "field_path": "description" }
+              ]
+            }
+            """;
+
+            var translation = Assert.NotNull(
+                JsonSerializer.Deserialize<AiDescriptionTranslationResponse>(json, WireOptions),
+                "the response deserializes");
+
+            Assert.Equal(2, translation.Warnings.Count, "both advisory warnings survive");
+            Assert.Equal(AiWarningCodes.OutputLanguageUnverified, translation.Warnings[0].Code,
+                "the language warning keeps its code");
+            Assert.Equal(AiWarningCodes.OutputRepetitionDetected, translation.Warnings[1].Code,
+                "the repetition warning keeps its code");
+            Assert.Equal(AiStatuses.SeverityWarning, translation.Warnings[0].Severity,
+                "the language warning carries the warning severity");
+            Assert.Equal("description", translation.Warnings[1].FieldPath,
+                "the repetition warning names the description field");
         });
     }
 

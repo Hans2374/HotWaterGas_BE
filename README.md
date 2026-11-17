@@ -19,7 +19,11 @@ touches the database.
 
 ## Requirements
 
-* **.NET SDK 8.0.204** (pinned via `global.json` with `rollForward: latestMinor`).
+* **.NET SDK 8.0.x** — pinned via `global.json` (`8.0.204` with
+  `rollForward: latestMinor`, so any installed 8.0.x SDK satisfies it).
+  Run the backend commands from **inside `HotWaterGas_BE`**, the directory
+  `global.json` applies to; from the repository root the effective SDK is
+  `10.0.301`, which is outside the pinned band.
 * **PostgreSQL** connection configured via `ConnectionStrings__DefaultConnection`
   (see `.env.example`).
 * A running **HotWaterGas_AI** Python service **only when AI

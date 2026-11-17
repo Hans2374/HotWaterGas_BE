@@ -991,22 +991,22 @@ public static class SteamSearchTests
                 .Select(a => a.Template)
                 .ToHashSet();
 
-            var generationRoutes = typeof(AdminProductAiDescriptionController)
+            var generationRoutes = typeof(AdminAiGenerationJobsController)
                 .GetMethods()
-                .SelectMany(m => m.GetCustomAttributes<HttpPostAttribute>())
+                .SelectMany(m => m.GetCustomAttributes<Microsoft.AspNetCore.Mvc.Routing.HttpMethodAttribute>())
                 .Select(a => a.Template)
                 .ToHashSet();
 
             var overlap = searchRoutes.Intersect(generationRoutes).ToList();
 
             Assert.Equal(0, overlap.Count,
-                "the search controller must not declare the same route as the generation controller");
+                "the search controller must not declare the same route as the job controller");
         });
 
         TestRunner.Test(Suite, "The search service is separate from the generation services", () =>
         {
             Assert.NotEqual(
-                typeof(IProductAiDescriptionService).FullName,
+                typeof(IProductAiDescriptionGenerator).FullName,
                 typeof(IProductSteamSearchService).FullName,
                 "the search service must not reuse the description service interface");
         });

@@ -91,22 +91,16 @@ public static class ControllerDecouplingTests
                 "the error never contains a base URL value");
         });
 
-        TestRunner.Test(Suite, "The controller never reads or logs a configuration value", () =>
-        {
-            var code = StripComments(File.ReadAllText(ControllerSourcePath));
-
-            Assert.DoesNotContain(code, "InternalToken",
-                "no controller reads or logs the internal token");
-            Assert.DoesNotContain(code, "options.BaseUrl",
-                "no controller reads or logs the base URL");
-        });
-
         TestRunner.Test(Suite, "No public DTO carries a token or a base URL", () =>
         {
             var dtoTypes = new[]
             {
                 typeof(AdminAiGenerateDescriptionRequest),
                 typeof(AiDescriptionTranslationResponse),
+                typeof(AdminAiCreateGenerationJobRequest),
+                typeof(AiGenerationJobResponse),
+                typeof(AdminAiGenerationJobListResponse),
+                typeof(AdminAiCancelGenerationJobResponse),
                 typeof(AdminSteamSearchRequest),
                 typeof(SteamSearchResponseDto),
             };
@@ -157,13 +151,23 @@ public static class ControllerDecouplingTests
             Assert.DoesNotContain(error.Message, SyntheticToken,
                 "the error never contains the token");
         });
+
+        TestRunner.Test(Suite, "The job controller never reads a configuration value", () =>
+        {
+            var code = StripComments(File.ReadAllText(JobControllerSourcePath));
+
+            Assert.DoesNotContain(code, "InternalToken",
+                "no controller reads or logs the internal token");
+            Assert.DoesNotContain(code, "options.BaseUrl",
+                "no controller reads or logs the base URL");
+        });
     }
 
     private static void RegisterAuthorizationIsIntact()
     {
-        TestRunner.Test(Suite, "The controller requires the Admin role", () =>
+        TestRunner.Test(Suite, "The job controller requires the Admin role", () =>
         {
-            var authorize = typeof(AdminProductAiDescriptionController)
+            var authorize = typeof(AdminAiGenerationJobsController)
                 .GetCustomAttributes<AuthorizeAttribute>()
                 .SingleOrDefault();
 
@@ -184,9 +188,9 @@ public static class ControllerDecouplingTests
 
     private static void RegisterNoDatabaseAccess()
     {
-        TestRunner.Test(Suite, "The AI controller has no database dependency", () =>
+        TestRunner.Test(Suite, "The job controller has no database dependency", () =>
         {
-            var constructor = typeof(AdminProductAiDescriptionController)
+            var constructor = typeof(AdminAiGenerationJobsController)
                 .GetConstructors()
                 .Single();
 
@@ -201,22 +205,23 @@ public static class ControllerDecouplingTests
 
             Assert.False(
                 parameterTypeNames.Any(t => t.Contains("DbContext", StringComparison.OrdinalIgnoreCase)),
-                "the AI controller is a pure HTTP orchestrator");
+                "the job controller reaches the database only through the job service");
         });
 
-        TestRunner.Test(Suite, "The disabled path never touches the database", async () =>
+        TestRunner.Test(Suite, "The disabled create path never touches the database", async () =>
         {
             // A provider-less context throws on any query, which is exactly
             // the probe we want: the feature-disabled path must not touch
             // the database. The controller does not even take one.
             _ = CreateProviderlessContext();
 
-            var controller = new AdminProductAiDescriptionController(
-                new FakeAiDescriptionService(),
-                Options.Create(new ProductAiDescriptionOptions { Enabled = false }),
-                NullLogger<AdminProductAiDescriptionController>.Instance);
+            var controller = new AdminAiGenerationJobsController(
+                new FakeAiGenerationJobService(),
+                new FakeCurrentUserService(Guid.NewGuid()),
+                Options.Create(new AiGenerationJobOptions { Enabled = false }),
+                NullLogger<AdminAiGenerationJobsController>.Instance);
 
-            var result = await controller.GenerateDescription(new AdminAiGenerateDescriptionRequest
+            var result = await controller.CreateJob(new AdminAiCreateGenerationJobRequest
             {
                 ProductName = "Aurora's Echo",
                 SteamAppId = 440,
@@ -232,43 +237,48 @@ public static class ControllerDecouplingTests
     /// </summary>
     private static void RegisterRouteIntegrity()
     {
-        TestRunner.Test(Suite, "The AI controller publishes exactly the canonical route and its alias", () =>
+        TestRunner.Test(Suite, "The job controller publishes exactly the six documented routes", () =>
         {
-            var routes = typeof(AdminProductAiDescriptionController)
+            var routes = typeof(AdminAiGenerationJobsController)
                 .GetMethods()
-                .SelectMany(m => m.GetCustomAttributes<HttpPostAttribute>())
-                .Select(a => a.Template)
-                .OrderBy(t => t, StringComparer.Ordinal)
+                .SelectMany(m => m.GetCustomAttributes<Microsoft.AspNetCore.Mvc.Routing.HttpMethodAttribute>())
+                .Select(a => $"{a.HttpMethods.First()} {a.Template}")
+                .OrderBy(r => r, StringComparer.Ordinal)
                 .ToList();
 
-            Assert.Equal(2, routes.Count,
-                "the canonical route and the compatibility alias, found: " + string.Join(", ", routes));
-            Assert.Contains(routes, "generate-description", "the canonical route");
-            Assert.Contains(routes, "generate-description-v3", "the compatibility alias");
+            Assert.Equal(6, routes.Count,
+                "the six documented routes, found: " + string.Join(", ", routes));
+
+            Assert.Contains(routes, "POST ", "the create route");
+            Assert.Contains(routes, "GET active", "the active route");
+            Assert.Contains(routes, "GET {id:guid}", "the get-by-id route");
+            Assert.Contains(routes, "PUT {id:guid}/draft", "the draft route");
+            Assert.Contains(routes, "POST {id:guid}/cancel", "the cancel route");
+            Assert.Contains(routes, "POST {id:guid}/retry", "the retry route");
         });
 
-        TestRunner.Test(Suite, "The AI and Steam Search controllers do not claim the same route", () =>
+        TestRunner.Test(Suite, "The job and Steam Search controllers do not claim the same route", () =>
         {
-            var aiRoutes = typeof(AdminProductAiDescriptionController)
+            var jobRoutes = typeof(AdminAiGenerationJobsController)
                 .GetMethods()
-                .SelectMany(m => m.GetCustomAttributes<HttpPostAttribute>())
-                .Select(a => a.Template)
+                .SelectMany(m => m.GetCustomAttributes<Microsoft.AspNetCore.Mvc.Routing.HttpMethodAttribute>())
+                .Select(a => a.Template ?? string.Empty)
                 .ToHashSet();
 
             var steamRoutes = typeof(AdminProductSteamSearchController)
                 .GetMethods()
                 .SelectMany(m => m.GetCustomAttributes<HttpPostAttribute>())
-                .Select(a => a.Template)
+                .Select(a => a.Template ?? string.Empty)
                 .ToHashSet();
 
-            var overlap = aiRoutes.Intersect(steamRoutes).ToList();
+            var overlap = jobRoutes.Intersect(steamRoutes).ToList();
             Assert.Equal(0, overlap.Count,
                 "the two controllers must not declare the same route");
         });
 
         TestRunner.Test(Suite, "The retired version-suffixed routes are gone", () =>
         {
-            var assembly = typeof(AdminProductAiDescriptionController).Assembly;
+            var assembly = typeof(AdminAiGenerationJobsController).Assembly;
 
             var retiredRoutes = assembly
                 .GetTypes()
@@ -297,11 +307,11 @@ public static class ControllerDecouplingTests
             System.Text.RegularExpressions.RegexOptions.Multiline);
     }
 
-    /// <summary>The path to the AI controller source file.</summary>
-    private static string ControllerSourcePath => FindSource("AdminProductAiDescriptionController.cs");
+    /// <summary>The path to the job controller source file.</summary>
+    private static string JobControllerSourcePath => FindSource("AdminAiGenerationJobsController.cs");
 
     /// <summary>
-    /// Walks up from the test binary to find a controller source file.
+    /// Walks up from the test binary to find a source file.
     /// </summary>
     private static string FindSource(string fileName)
     {

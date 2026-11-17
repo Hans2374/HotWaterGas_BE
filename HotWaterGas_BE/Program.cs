@@ -1,5 +1,8 @@
+using HotWaterGas_BE.Background;
 using HotWaterGas_BE.Config;
+using HotWaterGas_BE.Hubs;
 using HotWaterGas_BE.Middleware;
+using HotWaterGas_BE.Notifications;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.EntityFrameworkCore;
@@ -13,6 +16,23 @@ using Services.Implementations;
 using Services.Interfaces;
 
 var builder = WebApplication.CreateBuilder(args);
+
+// ── Request-URL logging guard ───────────────────────────────────────────────────
+//
+// The SignalR hub's WebSocket URL carries the Admin's access token as the
+// "access_token" query parameter, because the browser's WebSocket API
+// cannot set an Authorization header. ASP.NET Core's hosting diagnostics
+// logger writes the request's full URL — query string included — at
+// Information level, so an unguarded host would write that bearer token
+// to disk on every connection.
+//
+// The "Request starting" line is written BEFORE the request pipeline runs,
+// so no middleware can prevent it. The category's own log level is the
+// only lever, and it is pulled here.
+//
+// The trade-off: the host no longer writes one request line per request.
+// That is recorded in the S5 implementation report.
+RequestUrlLoggingGuard.SuppressRequestUrlLogging(builder.Logging);
 
 // ── Kestrel Configuration ──────────────────────────────────────────────────────
 // Production (Render/Docker): Listen on HTTP only with Render's PORT env var.
@@ -89,6 +109,17 @@ builder.Services.AddCors(options =>
 
 builder.Services.AddControllers();
 builder.Services.AddHttpContextAccessor();
+
+// ── SignalR ─────────────────────────────────────────────────────────────────────
+//
+// The AI-generation hub's real-time notifications. The hub itself carries
+// [Authorize(Roles = "Admin")], and the route is mapped AFTER the
+// authentication and authorization middleware below, so the policy is
+// enforced by the framework rather than by the hub's own code.
+//
+// SignalR registers no user-hosted service, so this registration does not
+// change the hosted-service ordering that the worker depends on.
+builder.Services.AddSignalR();
 // ── AI Service Integrations ─────────────────────────────────────────────
 // The HotWaterGas_AI Python service integrations: the AI description
 // generation and the Steam Store Search.
@@ -124,6 +155,70 @@ builder.Services.AddDataProtection()
 builder.Services.AddRepos();
 builder.Services.AddServs();
 builder.Services.AddAuthOptions(builder.Configuration);
+
+// The asynchronous AI generation job subsystem's configuration. The section
+// is "Ai:Job" (singular). The effective job switch is the conjunction of
+// the shared master switch and the job switch, and it is resolved in
+// exactly one place — AiGenerationJobOptions.EffectiveJobEnabled.
+//
+// This registers the CONFIGURATION only. The worker and the cleanup service
+// are hosted services and are registered in a later stage.
+builder.Services.AddAiJobOptions(builder.Configuration);
+
+// ── The AI generation notifier ────────────────────────────────────────────────
+//
+// The worker's notification path. The notifier publishes a MINIMAL,
+// metadata-only payload to the owning Admin's SignalR group after a state
+// change has been persisted.
+//
+// The lifetime is a SINGLETON, because the worker that consumes it is a
+// singleton: a scoped service must never enter the worker's constructor.
+// The implementation depends only on IHubContext<AiGenerationHub>, which
+// ASP.NET Core registers as a singleton.
+builder.Services.AddSingleton<IAiGenerationNotifier, AiGenerationSignalRNotifier>();
+
+// ── The retention cleanup service ─────────────────────────────────────────
+// The hosted service that sweeps the terminal AI generation jobs whose
+// retention window has closed.
+//
+// It is a maintenance task, NOT a job: it is deliberately NOT gated by the
+// job switch, because retention must keep running even when job
+// processing is off, or terminal rows would accumulate indefinitely.
+//
+// The registration ORDER matters, and it is the mirror image of the
+// worker's: hosted services are stopped in LIFO order, so this service is
+// registered BEFORE the worker in order to be stopped AFTER it. The worker
+// therefore drains its in-flight generation and releases its slot before
+// the sweeper is asked to stop.
+//
+// The cleanup service MUST tolerate being stopped with an already-
+// cancelled token: the worker's StopAsync may return because the shared
+// host deadline expired, in which case the host's token is already
+// cancelled by the time this service's StopAsync is invoked. The service
+// therefore treats a cancellation as its normal exit path.
+//
+// The service is a singleton and holds no scoped service: it injects
+// IServiceScopeFactory and creates a fresh scope per sweep tick.
+builder.Services.AddHostedService<AiGenerationJobCleanupService>();
+
+// ── The AI generation worker ──────────────────────────────────────────────
+// The background worker that executes the asynchronous AI description-
+// generation jobs. Exactly ONE instance is registered: the worker is the
+// single sequential loop that keeps "one global generation at a time"
+// true WITHIN one process.
+//
+// That guarantee does NOT extend across processes. It depends on the
+// single-backend-instance deployment constraint, and the worker contains
+// no multi-instance coordination of any kind — no Redis, no broker, no
+// advisory lock. A deployment that scales out must keep exactly one
+// instance running the worker.
+//
+// The registration ORDER matters: hosted services are stopped in LIFO
+// order, so registering the worker LAST among the user-hosted services
+// means it is stopped FIRST. The retention cleanup service above is
+// registered BEFORE this call, so it is stopped after the worker.
+builder.Services.AddHostedService<AiGenerationWorker>();
+
 builder.Services.AddHttpClient<IEmailService, MailerSendEmailService>(client =>
 {
     client.BaseAddress = new Uri("https://api.mailersend.com/v1/");
@@ -278,5 +373,16 @@ app.MapGet("/health", () => Results.Ok(new
 }));
 
 app.MapControllers();
+
+// ── The AI generation hub ──────────────────────────────────────────────────────
+//
+// The real-time notification endpoint. It is mapped HERE, after
+// UseAuthentication and UseAuthorization, so the hub's [Authorize(Roles =
+// "Admin")] policy is enforced by the authorization middleware.
+//
+// The route is the hub's own constant, so the JWT query-token extraction
+// and the route can never drift apart: the query token is accepted on
+// exactly this path and nowhere else.
+app.MapHub<AiGenerationHub>(AiGenerationHub.RoutePath);
 
 app.Run();

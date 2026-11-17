@@ -2,209 +2,256 @@ using System.Reflection;
 using HotWaterGas_BE.Controllers;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.Routing;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Repos.Models;
 using Services.DTOs;
 using Services.Implementations;
 
 namespace HotWaterGas_BE.Tests;
 
 /// <summary>
-/// Tests for <see cref="AdminProductAiDescriptionController"/>.
+/// Tests for <see cref="AdminAiGenerationJobsController"/>.
 /// </summary>
 /// <remarks>
 /// <para>
 /// <b>Scope and honesty about coverage.</b> These tests exercise the
-/// controller's real code path. The controller has <b>no</b>
-/// database dependency at all, so there is no provider-less context to
-/// trip over: the controller simply cannot write, and the structural
-/// assertions below prove it.
+/// controller's real code path against a recording fake of the job
+/// service. No database is contacted — the fake never touches one — and
+/// no HTTP request is made anywhere in this file.
 /// </para>
 /// <para>
-/// No database is contacted and no HTTP request is made anywhere in this
-/// file. The upstream is a recording fake.
+/// The upstream service is <b>not</b> injected into the controller at all,
+/// so the "no inline upstream call" property is proved structurally by
+/// the constructor inspection rather than by a counter.
 /// </para>
 /// </remarks>
 public static class ControllerTests
 {
-    private const string Suite = "Controller (AdminProductAiDescriptionController)";
+    private const string Suite = "Controller (AdminAiGenerationJobsController)";
 
-    private static AdminProductAiDescriptionController CreateController(
-        FakeAiDescriptionService service,
-        ProductAiDescriptionOptions options) =>
-        new(service,
-            Options.Create(options),
-            NullLogger<AdminProductAiDescriptionController>.Instance);
+    /// <summary>The owner the fake current-user service resolves.</summary>
+    private static readonly Guid OwnerId = Guid.Parse("11111111-1111-1111-1111-111111111111");
 
-    private static ProductAiDescriptionOptions EnabledOptions() => new()
+    /// <summary>A second Admin, used to prove owner isolation.</summary>
+    private static readonly Guid OtherOwnerId = Guid.Parse("22222222-2222-2222-2222-222222222222");
+
+    private static AdminAiGenerationJobsController CreateController(
+        FakeAiGenerationJobService service,
+        AiGenerationJobOptions? options = null,
+        Guid? ownerId = null)
+    {
+        var jobOptions = options ?? EnabledJobOptions();
+
+        // The effective switch is the conjunction of the master switch and
+        // the job switch, so an "enabled" controller needs both.
+        SetMasterSwitch(jobOptions, masterEnabled: true);
+
+        return new AdminAiGenerationJobsController(
+            service,
+            new FakeCurrentUserService(ownerId ?? OwnerId),
+            Options.Create(jobOptions),
+            NullLogger<AdminAiGenerationJobsController>.Instance);
+    }
+
+    private static AiGenerationJobOptions EnabledJobOptions() => new()
     {
         Enabled = true,
-        BaseUrl = "http://python.test",
-        InternalToken = "synthetic-internal-token-for-tests",
-        TimeoutSeconds = 30,
     };
 
     public static void Register()
     {
         RegisterRouteAndAuthorization();
-        RegisterDisabledShortCircuit();
-        RegisterValidationGating();
-        RegisterUpstreamMapping();
-        RegisterNoPersistence();
+        RegisterCreate();
+        RegisterActiveJobs();
+        RegisterGetJob();
+        RegisterSaveDraft();
+        RegisterCancel();
+        RegisterRetry();
+        RegisterOwnership();
     }
+
+    // ── Routes and authorization ─────────────────────────────────────────
 
     private static void RegisterRouteAndAuthorization()
     {
-        TestRunner.Test(Suite, "The canonical action is an HTTP POST named generate-description", () =>
+        TestRunner.Test(Suite, "The controller is routed under api/admin/ai-generation-jobs", () =>
         {
-            var method = typeof(AdminProductAiDescriptionController)
-                .GetMethod("GenerateDescription");
-
-            Assert.NotNull(method, "the canonical action exists");
-
-            var route = method!.GetCustomAttributes<HttpPostAttribute>().SingleOrDefault();
-            Assert.NotNull(route, "the canonical action is an [HttpPost]");
-            Assert.Equal("generate-description", route!.Template, "the route template");
-
-            var controllerRoute = typeof(AdminProductAiDescriptionController)
+            var controllerRoute = typeof(AdminAiGenerationJobsController)
                 .GetCustomAttributes<RouteAttribute>().Single();
-            Assert.Equal("api/admin/products", controllerRoute.Template, "the controller route");
 
-            Assert.Equal(
-                "api/admin/products/generate-description",
-                $"{controllerRoute.Template}/{route.Template}",
-                "the full route");
-        });
-
-        TestRunner.Test(Suite, "The legacy route is a compatibility alias for the same handler", () =>
-        {
-            var method = typeof(AdminProductAiDescriptionController)
-                .GetMethod("GenerateDescriptionLegacy");
-
-            Assert.NotNull(method, "the legacy alias action exists");
-
-            var route = method!.GetCustomAttributes<HttpPostAttribute>().SingleOrDefault();
-            Assert.NotNull(route, "the legacy alias is an [HttpPost]");
-            Assert.Equal("generate-description-v3", route!.Template, "the legacy route template");
-
-            // The alias must be excluded from the published contract, so
-            // the OpenAPI document advertises only the canonical route.
-            var explorer = method.GetCustomAttributes<ApiExplorerSettingsAttribute>().SingleOrDefault();
-            Assert.NotNull(explorer, "the legacy alias carries [ApiExplorerSettings]");
-            Assert.True(explorer!.IgnoreApi,
-                "the legacy alias is excluded from the published contract");
-
-            // The canonical action must remain documented.
-            var canonical = typeof(AdminProductAiDescriptionController)
-                .GetMethod("GenerateDescription")!;
-            var canonicalExplorer = canonical.GetCustomAttributes<ApiExplorerSettingsAttribute>().SingleOrDefault();
-            Assert.True(
-                canonicalExplorer is null || !canonicalExplorer.IgnoreApi,
-                "the canonical route stays in the published contract");
+            Assert.Equal("api/admin/ai-generation-jobs", controllerRoute.Template,
+                "the route prefix");
         });
 
         TestRunner.Test(Suite, "The controller requires the Admin role", () =>
         {
-            var authorize = typeof(AdminProductAiDescriptionController)
+            var authorize = typeof(AdminAiGenerationJobsController)
                 .GetCustomAttributes<AuthorizeAttribute>().SingleOrDefault();
 
             Assert.NotNull(authorize, "the controller carries [Authorize]");
             Assert.Equal("Admin", authorize!.Roles, "the required role");
         });
 
-        TestRunner.Test(Suite, "The canonical action does not weaken the controller's authorization", () =>
+        TestRunner.Test(Suite, "All six routes exist with the specified methods and templates", () =>
         {
-            var method = typeof(AdminProductAiDescriptionController)
-                .GetMethod("GenerateDescription")!;
+            var routes = CollectRoutes();
 
-            var actionLevel = method.GetCustomAttributes<AuthorizeAttribute>().SingleOrDefault();
-
-            Assert.True(
-                actionLevel is null
-                || string.IsNullOrWhiteSpace(actionLevel.Roles)
-                || actionLevel.Roles == "Admin",
-                "the action either has no role override or keeps the Admin role");
-        });
-
-        TestRunner.Test(Suite, "The legacy alias does not weaken the controller's authorization", () =>
-        {
-            var method = typeof(AdminProductAiDescriptionController)
-                .GetMethod("GenerateDescriptionLegacy")!;
-
-            var actionLevel = method.GetCustomAttributes<AuthorizeAttribute>().SingleOrDefault();
-
-            Assert.True(
-                actionLevel is null
-                || string.IsNullOrWhiteSpace(actionLevel.Roles)
-                || actionLevel.Roles == "Admin",
-                "the alias either has no role override or keeps the Admin role");
-        });
-
-        TestRunner.Test(Suite, "The canonical action declares its response types", () =>
-        {
-            var method = typeof(AdminProductAiDescriptionController)
-                .GetMethod("GenerateDescription")!;
-
-            var statuses = method.GetCustomAttributes<ProducesResponseTypeAttribute>()
-                .Select(a => a.StatusCode)
-                .ToHashSet();
-
-            foreach (var expected in new[]
-                     {
-                         200, 400, 401, 403, 404, 409, 413, 500, 502, 503, 504,
-                     })
+            var expected = new (string Method, string Template)[]
             {
-                Assert.True(statuses.Contains(expected),
-                    $"the declared response types include {expected}");
+                ("POST", string.Empty),
+                ("GET", "active"),
+                ("GET", "{id:guid}"),
+                ("PUT", "{id:guid}/draft"),
+                ("POST", "{id:guid}/cancel"),
+                ("POST", "{id:guid}/retry"),
+            };
+
+            Assert.Equal(expected.Length, routes.Count,
+                "exactly six routes, found: " + string.Join(", ", routes.Select(r => $"{r.Method} {r.Template}")));
+
+            foreach (var (method, template) in expected)
+            {
+                Assert.True(
+                    routes.Contains((method, template)),
+                    $"the {method} {template} route exists");
             }
         });
 
-        TestRunner.Test(Suite, "The route does not collide with the Steam Search route", () =>
+        TestRunner.Test(Suite, "Every action keeps the controller's Admin role", () =>
         {
-            var aiRoutes = typeof(AdminProductAiDescriptionController)
-                .GetMethods()
-                .SelectMany(m => m.GetCustomAttributes<HttpPostAttribute>())
-                .Select(a => a.Template)
-                .ToHashSet();
-
-            var steamRoutes = typeof(AdminProductSteamSearchController)
-                .GetMethods()
-                .SelectMany(m => m.GetCustomAttributes<HttpPostAttribute>())
-                .Select(a => a.Template)
-                .ToHashSet();
-
-            Assert.Equal(0, aiRoutes.Intersect(steamRoutes).Count(),
-                "the two controllers must not claim the same action route");
-        });
-
-        TestRunner.Test(Suite, "No retired version-specific AI controller remains", () =>
-        {
-            // The v1 and v2 controllers were retired together with their
-            // Python endpoints. This pins their absence structurally.
-            var assembly = typeof(AdminProductAiDescriptionController).Assembly;
-
-            var retired = assembly
-                .GetTypes()
-                .Where(t => t.Name.Contains("ControllerV1") || t.Name.Contains("ControllerV2"))
-                .Select(t => t.FullName)
+            var actions = typeof(AdminAiGenerationJobsController)
+                .GetMethods(BindingFlags.Public | BindingFlags.Instance)
+                .Where(m => m.GetCustomAttributes<HttpMethodAttribute>().Any())
                 .ToList();
 
-            Assert.Equal(0, retired.Count,
-                "no version-suffixed AI controller may remain: " + string.Join(", ", retired));
+            Assert.Equal(6, actions.Count, "six action methods");
+
+            foreach (var action in actions)
+            {
+                var actionLevel = action.GetCustomAttributes<AuthorizeAttribute>().SingleOrDefault();
+
+                Assert.True(
+                    actionLevel is null
+                    || string.IsNullOrWhiteSpace(actionLevel.Roles)
+                    || actionLevel.Roles == "Admin",
+                    $"{action.Name} either has no role override or keeps the Admin role");
+            }
+        });
+
+        TestRunner.Test(Suite, "The controller injects no upstream-calling service", () =>
+        {
+            var constructor = typeof(AdminAiGenerationJobsController)
+                .GetConstructors().Single();
+
+            var parameterTypeNames = constructor.GetParameters()
+                .Select(p => p.ParameterType.Name)
+                .ToList();
+
+            // The upstream generator performs the actual generation. The
+            // job controller must never hold one, or an HTTP request could
+            // call the upstream inline.
+            Assert.False(
+                parameterTypeNames.Any(t => t.Contains("DescriptionGenerator", StringComparison.Ordinal)
+                                            || t.Contains("DescriptionService", StringComparison.Ordinal)
+                                            || t.Contains("SteamSearchService", StringComparison.Ordinal)),
+                "the controller must not inject an upstream-calling service: "
+                + string.Join(", ", parameterTypeNames));
+
+            // It must never take a product service either: the job
+            // controller never touches products.
+            Assert.False(
+                parameterTypeNames.Any(t => t.Contains("ProductService", StringComparison.Ordinal)),
+                "the controller must not inject a product service: "
+                + string.Join(", ", parameterTypeNames));
+        });
+
+        TestRunner.Test(Suite, "The controller has no database dependency", () =>
+        {
+            var constructor = typeof(AdminAiGenerationJobsController)
+                .GetConstructors().Single();
+
+            var parameterTypeNames = constructor.GetParameters()
+                .Select(p => p.ParameterType.Name)
+                .ToList();
+
+            Assert.False(
+                parameterTypeNames.Any(t => t.Contains("DbContext", StringComparison.OrdinalIgnoreCase)),
+                "the controller reaches the database only through the job service");
+        });
+
+        TestRunner.Test(Suite, "The Steam search route is unchanged", () =>
+        {
+            var searchRoutes = typeof(AdminProductSteamSearchController)
+                .GetMethods()
+                .SelectMany(m => m.GetCustomAttributes<HttpPostAttribute>())
+                .Select(a => a.Template)
+                .ToHashSet();
+
+            Assert.True(searchRoutes.Contains("search-steam-games"),
+                "the Steam search endpoint keeps its route");
+
+            var controllerRoute = typeof(AdminProductSteamSearchController)
+                .GetCustomAttributes<RouteAttribute>().Single();
+
+            Assert.Equal("api/admin/products", controllerRoute.Template,
+                "the Steam search controller keeps its route prefix");
         });
     }
 
-    private static void RegisterDisabledShortCircuit()
+    // ── Create ───────────────────────────────────────────────────────────
+
+    private static void RegisterCreate()
     {
-        TestRunner.Test(Suite, "A disabled feature returns 503 without reaching the upstream", async () =>
+        TestRunner.Test(Suite, "Create returns 201 with the job DTO", async () =>
         {
-            var service = new FakeAiDescriptionService();
-            var controller = CreateController(service, new ProductAiDescriptionOptions
+            var service = new FakeAiGenerationJobService();
+            var controller = CreateController(service);
+
+            var job = FakeAiGenerationJobService.NewJob(OwnerId);
+            service.JobToCreate = job;
+
+            var result = await controller.CreateJob(new AdminAiCreateGenerationJobRequest
+            {
+                ProductName = "Aurora's Echo",
+                SteamAppId = 440,
+            });
+
+            var created = Assert.NotNull(result as CreatedAtActionResult, "a 201 result");
+            Assert.Equal(201, created.StatusCode, "the status code");
+
+            var body = Assert.NotNull(created.Value as AiGenerationJobResponse, "the job DTO");
+            Assert.Equal(job.Id, body.Id, "the job id");
+            Assert.Equal("Aurora's Echo", body.ProductName, "the product name");
+            Assert.Equal(440, body.SteamAppId, "the Steam App ID");
+            Assert.Equal(AiGenerationJobStatuses.Queued, body.Status, "the status");
+        });
+
+        TestRunner.Test(Suite, "Create is scoped to the authenticated owner", async () =>
+        {
+            var service = new FakeAiGenerationJobService();
+            var controller = CreateController(service);
+
+            await controller.CreateJob(new AdminAiCreateGenerationJobRequest
+            {
+                ProductName = "Aurora's Echo",
+                SteamAppId = 440,
+            });
+
+            Assert.Equal(1, service.OwnerIds.Count, "the owner was resolved once");
+            Assert.Equal(OwnerId, service.OwnerIds[0], "the owner is the authenticated Admin");
+        });
+
+        TestRunner.Test(Suite, "Create returns 503 when the effective switch is off", async () =>
+        {
+            var service = new FakeAiGenerationJobService();
+            var controller = CreateController(service, new AiGenerationJobOptions
             {
                 Enabled = false,
             });
 
-            var result = await controller.GenerateDescription(new AdminAiGenerateDescriptionRequest
+            var result = await controller.CreateJob(new AdminAiCreateGenerationJobRequest
             {
                 ProductName = "Aurora's Echo",
                 SteamAppId = 440,
@@ -212,359 +259,621 @@ public static class ControllerTests
 
             var status = Assert.NotNull(result as ObjectResult, "a status-coded result");
             Assert.Equal(503, status.StatusCode, "the status code");
-            Assert.Equal(0, service.CallCount, "the upstream service must not be reached");
+            Assert.Equal(0, service.OwnerIds.Count, "no job service call may be made");
         });
 
-        TestRunner.Test(Suite, "The disabled response leaks no configuration detail", async () =>
+        TestRunner.Test(Suite, "Create returns 503 when the master switch is off", async () =>
         {
-            var service = new FakeAiDescriptionService();
-            var controller = CreateController(service, new ProductAiDescriptionOptions
+            var service = new FakeAiGenerationJobService();
+            var controller = CreateController(service, new AiGenerationJobOptions
             {
-                Enabled = false,
+                Enabled = true,
             });
 
-            var result = await controller.GenerateDescription(new AdminAiGenerateDescriptionRequest
+            // The master switch is off. The job switch alone cannot enable
+            // job creation.
+            var controllerWithMasterOff = new AdminAiGenerationJobsController(
+                service,
+                new FakeCurrentUserService(OwnerId),
+                Options.Create(BuildJobOptions(masterEnabled: false, jobEnabled: true)),
+                NullLogger<AdminAiGenerationJobsController>.Instance);
+
+            var result = await controllerWithMasterOff.CreateJob(new AdminAiCreateGenerationJobRequest
             {
                 ProductName = "Aurora's Echo",
                 SteamAppId = 440,
             });
 
             var status = Assert.NotNull(result as ObjectResult, "a status-coded result");
-            var body = status.Value?.ToString() ?? string.Empty;
+            Assert.Equal(503, status.StatusCode, "the master switch cannot be overridden");
+            Assert.Equal(0, service.OwnerIds.Count, "no job service call may be made");
+        });
 
-            Assert.Contains(body, "disabled", "the response says the feature is disabled");
-            Assert.DoesNotContain(body, "http://", "no configuration detail is exposed");
-            Assert.DoesNotContain(body, "python.test", "no upstream host is exposed");
-            Assert.DoesNotContain(body, "InternalToken", "no configuration key is exposed");
+        TestRunner.Test(Suite, "A null create request is rejected", async () =>
+        {
+            var service = new FakeAiGenerationJobService();
+            var controller = CreateController(service);
+
+            var result = await controller.CreateJob(null!);
+
+            var badRequest = Assert.NotNull(result as BadRequestObjectResult, "a 400 result");
+            Assert.Equal(400, badRequest.StatusCode, "the status code");
+            Assert.Equal(0, service.OwnerIds.Count, "no job service call may be made");
+        });
+
+        TestRunner.Test(Suite, "The create request reaches the service unchanged", async () =>
+        {
+            var service = new FakeAiGenerationJobService();
+            var controller = CreateController(service);
+
+            var request = new AdminAiCreateGenerationJobRequest
+            {
+                ProductName = "Aurora's Echo",
+                SteamAppId = 440,
+                OperationType = AiGenerationJobOperationTypes.Edit,
+                ProductId = Guid.NewGuid(),
+            };
+
+            await controller.CreateJob(request);
+
+            Assert.Equal(1, service.CreateRequests.Count, "the service was called once");
+            Assert.Equal("Aurora's Echo", service.CreateRequests[0].ProductName, "the product name");
+            Assert.Equal(440, service.CreateRequests[0].SteamAppId, "the Steam App ID");
+            Assert.Equal(AiGenerationJobOperationTypes.Edit, service.CreateRequests[0].OperationType,
+                "the operation type");
+            Assert.Equal(request.ProductId, service.CreateRequests[0].ProductId, "the product id");
         });
     }
 
-    private static void RegisterValidationGating()
+    // ── Active jobs ──────────────────────────────────────────────────────
+
+    private static void RegisterActiveJobs()
     {
-        TestRunner.Test(Suite, "A null request is rejected", async () =>
+        TestRunner.Test(Suite, "The active endpoint returns 200 with the active job and the recent jobs", async () =>
         {
-            var service = new FakeAiDescriptionService();
-            var controller = CreateController(service, EnabledOptions());
+            var service = new FakeAiGenerationJobService();
+            var controller = CreateController(service);
 
-            var result = await controller.GenerateDescription(null!);
+            var active = FakeAiGenerationJobService.NewJob(OwnerId, AiGenerationJobStatuses.Processing);
+            var recent = FakeAiGenerationJobService.NewJob(OwnerId, AiGenerationJobStatuses.Completed);
 
-            var badRequest = Assert.NotNull(result as BadRequestObjectResult, "a 400 result");
-            Assert.Equal(400, badRequest.StatusCode, "the status code");
-            Assert.Equal(0, service.CallCount, "the upstream service must not be reached");
+            service.ActiveJobToReturn = active;
+            service.RecentJobsToReturn.Add(recent);
+
+            var result = await controller.GetActiveJobs();
+
+            var ok = Assert.NotNull(result as OkObjectResult, "a 200 result");
+            var body = Assert.NotNull(ok.Value as AdminAiGenerationJobListResponse, "the list response");
+
+            Assert.NotNull(body.ActiveJob, "the active job is returned");
+            Assert.Equal(active.Id, body.ActiveJob!.Id, "the active job id");
+            Assert.Equal(1, body.Jobs.Count, "the recent jobs are returned");
+            Assert.Equal(recent.Id, body.Jobs[0].Id, "the recent job id");
         });
 
-        TestRunner.Test(Suite, "A blank product name is rejected", async () =>
+        TestRunner.Test(Suite, "The active endpoint returns a null active job when there is none", async () =>
         {
-            var service = new FakeAiDescriptionService();
-            var controller = CreateController(service, EnabledOptions());
+            var service = new FakeAiGenerationJobService();
+            var controller = CreateController(service);
 
-            var result = await controller.GenerateDescription(new AdminAiGenerateDescriptionRequest
-            {
-                ProductName = "   ",
-                SteamAppId = 440,
-            });
+            var result = await controller.GetActiveJobs();
 
-            var badRequest = Assert.NotNull(result as BadRequestObjectResult, "a 400 result");
-            Assert.Equal(400, badRequest.StatusCode, "the status code");
-            Assert.Equal(0, service.CallCount, "the upstream service must not be reached");
+            var ok = Assert.NotNull(result as OkObjectResult, "a 200 result");
+            var body = Assert.NotNull(ok.Value as AdminAiGenerationJobListResponse, "the list response");
+
+            Assert.True(body.ActiveJob is null, "there is no active job");
+            Assert.Equal(0, body.Jobs.Count, "there are no recent jobs");
         });
 
-        TestRunner.Test(Suite, "A missing Steam App ID is rejected", async () =>
+        TestRunner.Test(Suite, "The active endpoint is scoped to the owner", async () =>
         {
-            // The path needs an App ID: without one there is no English
-            // Steam source to translate, and the App ID is never inferred
-            // from the product name.
-            var service = new FakeAiDescriptionService();
-            var controller = CreateController(service, EnabledOptions());
+            var service = new FakeAiGenerationJobService();
+            var controller = CreateController(service);
 
-            var result = await controller.GenerateDescription(new AdminAiGenerateDescriptionRequest
-            {
-                ProductName = "Aurora's Echo",
-            });
+            await controller.GetActiveJobs();
 
-            var badRequest = Assert.NotNull(result as BadRequestObjectResult, "a 400 result");
-            Assert.Equal(400, badRequest.StatusCode, "the status code");
-            Assert.Equal(0, service.CallCount, "the upstream service must not be reached");
+            Assert.Equal(1, service.OwnerIds.Count, "the owner was resolved once");
+            Assert.Equal(OwnerId, service.OwnerIds[0], "the owner is the authenticated Admin");
         });
 
-        TestRunner.Test(Suite, "An out-of-range Steam App ID is rejected", async () =>
+        TestRunner.Test(Suite, "The active endpoint stays available when job processing is disabled", async () =>
         {
-            var service = new FakeAiDescriptionService();
-            var controller = CreateController(service, EnabledOptions());
-
-            var result = await controller.GenerateDescription(new AdminAiGenerateDescriptionRequest
+            var service = new FakeAiGenerationJobService();
+            var controller = CreateController(service, new AiGenerationJobOptions
             {
-                ProductName = "Aurora's Echo",
-                SteamAppId = 0,
+                Enabled = false,
             });
 
-            var badRequest = Assert.NotNull(result as BadRequestObjectResult, "a 400 result");
-            Assert.Equal(400, badRequest.StatusCode, "the status code");
-            Assert.Equal(0, service.CallCount, "the upstream service must not be reached");
+            var result = await controller.GetActiveJobs();
+
+            var ok = Assert.NotNull(result as OkObjectResult, "a 200 result");
+            Assert.NotNull(ok, "an existing job can always be inspected");
         });
     }
 
-    private static void RegisterUpstreamMapping()
+    // ── Get one job ──────────────────────────────────────────────────────
+
+    private static void RegisterGetJob()
     {
-        TestRunner.Test(Suite, "The legacy alias behaves exactly like the canonical action", async () =>
+        TestRunner.Test(Suite, "Get by id returns 200 with the job DTO", async () =>
         {
-            // The compatibility alias is a thin delegation: it must produce
-            // the same response and forward the same payload. If it ever
-            // drifted, a frontend on the legacy route and one on the
-            // canonical route would see different contracts.
-            var canonicalService = new FakeAiDescriptionService
-            {
-                Response = new AiDescriptionTranslationResponse
-                {
-                    SchemaVersion = "3",
-                    Description = new AiTranslatedDescriptionDto
-                    {
-                        Text = "Mo ta.",
-                        Language = "vi",
-                        WordCount = 2,
-                        Verification = new AiVerificationDto { Status = AiStatuses.Unverified },
-                    },
-                },
-            };
+            var service = new FakeAiGenerationJobService();
+            var controller = CreateController(service);
 
-            var legacyService = new FakeAiDescriptionService
-            {
-                Response = canonicalService.Response,
-            };
+            var job = FakeAiGenerationJobService.NewJob(OwnerId, AiGenerationJobStatuses.Completed);
+            job.EditedDraft = "Bản nháp.";
+            service.JobToGet = job;
 
-            var canonicalController = CreateController(canonicalService, EnabledOptions());
-            var legacyController = CreateController(legacyService, EnabledOptions());
+            var result = await controller.GetJob(job.Id);
 
-            var canonical = await canonicalController.GenerateDescription(new AdminAiGenerateDescriptionRequest
-            {
-                ProductName = "Aurora's Echo",
-                SteamAppId = 440,
-            });
+            var ok = Assert.NotNull(result as OkObjectResult, "a 200 result");
+            var body = Assert.NotNull(ok.Value as AiGenerationJobResponse, "the job DTO");
 
-            var legacy = await legacyController.GenerateDescriptionLegacy(new AdminAiGenerateDescriptionRequest
-            {
-                ProductName = "Aurora's Echo",
-                SteamAppId = 440,
-            });
-
-            var canonicalOk = Assert.NotNull(canonical as OkObjectResult, "a 200 canonical result");
-            var legacyOk = Assert.NotNull(legacy as OkObjectResult, "a 200 legacy result");
-
-            Assert.Equal(
-                canonicalOk.Value?.GetType(),
-                legacyOk.Value?.GetType(),
-                "both routes return the same response type");
-
-            Assert.Equal(1, canonicalService.CallCount, "the canonical route reached the service");
-            Assert.Equal(1, legacyService.CallCount, "the legacy route reached the service");
-
-            Assert.Equal(
-                canonicalService.Requests[0].ProductName,
-                legacyService.Requests[0].ProductName,
-                "both routes forward the same product name");
-            Assert.Equal(
-                canonicalService.Requests[0].SteamAppId,
-                legacyService.Requests[0].SteamAppId,
-                "both routes forward the same Steam App ID");
+            Assert.Equal(job.Id, body.Id, "the job id");
+            Assert.Equal("Bản nháp.", body.EditedDraft, "the persisted draft");
         });
 
-        TestRunner.Test(Suite, "A valid request is forwarded with the trimmed name and the App ID", async () =>
+        TestRunner.Test(Suite, "Get by id returns 404 when the job is absent or not owned", async () =>
         {
-            var service = new FakeAiDescriptionService();
-            var controller = CreateController(service, EnabledOptions());
+            var service = new FakeAiGenerationJobService();
+            var controller = CreateController(service);
 
-            await controller.GenerateDescription(new AdminAiGenerateDescriptionRequest
-            {
-                ProductName = "  Aurora's Echo  ",
-                SteamAppId = 440,
-            });
+            // The service returns null for BOTH "does not exist" and
+            // "belongs to another Admin" — the controller must report the
+            // same 404 for both.
+            service.JobToGet = null;
 
-            Assert.Equal(1, service.CallCount, "the upstream service was reached");
-            Assert.Equal("Aurora's Echo", service.Requests[0].ProductName, "the product name is trimmed");
-            Assert.Equal(440, service.Requests[0].SteamAppId, "the asserted Steam App ID is forwarded");
+            var result = await controller.GetJob(Guid.NewGuid());
+
+            var notFound = Assert.NotNull(result as NotFoundObjectResult, "a 404 result");
+            Assert.Equal(404, notFound.StatusCode, "the status code");
         });
 
-        TestRunner.Test(Suite, "The whole payload is returned to the admin", async () =>
+        TestRunner.Test(Suite, "Get by id is owner-scoped", async () =>
         {
-            var service = new FakeAiDescriptionService
-            {
-                Response = new AiDescriptionTranslationResponse
-                {
-                    SchemaVersion = "3",
-                    Description = new AiTranslatedDescriptionDto
-                    {
-                        Text = "Mo ta.",
-                        Language = "vi",
-                        WordCount = 2,
-                        WithinTargetRange = false,
-                        Verification = new AiVerificationDto { Status = AiStatuses.Unverified },
-                    },
-                    DescriptionSource = new AiDescriptionSourceDto
-                    {
-                        SourceTokenCount = 310,
-                        SourceSufficient = false,
-                        MinSourceTokens = 350,
-                    },
-                    Warnings = new List<AiWarningDto>
-                    {
-                        new()
-                        {
-                            Code = AiWarningCodes.TranslationBelowTarget,
-                            Severity = AiStatuses.SeverityInfo,
-                            Message = "m",
-                            FieldPath = "description",
-                        },
-                    },
-                },
-            };
+            var service = new FakeAiGenerationJobService();
+            var controller = CreateController(service);
 
-            var controller = CreateController(service, EnabledOptions());
+            var jobId = Guid.NewGuid();
+            await controller.GetJob(jobId);
 
-            var result = await controller.GenerateDescription(new AdminAiGenerateDescriptionRequest
+            Assert.Equal(1, service.OwnerIds.Count, "the owner was resolved once");
+            Assert.Equal(OwnerId, service.OwnerIds[0], "the owner predicate is applied");
+            Assert.Equal(jobId, service.JobIds[0], "the job id was forwarded");
+        });
+
+        TestRunner.Test(Suite, "Get by id stays available when job processing is disabled", async () =>
+        {
+            var service = new FakeAiGenerationJobService();
+            var controller = CreateController(service, new AiGenerationJobOptions
             {
-                ProductName = "Aurora's Echo",
-                SteamAppId = 440,
+                Enabled = false,
+            });
+
+            var job = FakeAiGenerationJobService.NewJob(OwnerId);
+            service.JobToGet = job;
+
+            var result = await controller.GetJob(job.Id);
+
+            var ok = Assert.NotNull(result as OkObjectResult, "a 200 result");
+            Assert.NotNull(ok, "an existing job can always be inspected");
+        });
+    }
+
+    // ── Save draft ───────────────────────────────────────────────────────
+
+    private static void RegisterSaveDraft()
+    {
+        TestRunner.Test(Suite, "Save draft returns 200 with the updated job", async () =>
+        {
+            var service = new FakeAiGenerationJobService();
+            var controller = CreateController(service);
+
+            var job = FakeAiGenerationJobService.NewJob(OwnerId, AiGenerationJobStatuses.Completed);
+            job.EditedDraft = "Bản nháp đã sửa.";
+            service.JobToSaveDraft = job;
+
+            var result = await controller.SaveDraft(job.Id, new AdminAiUpdateGenerationJobDraftRequest
+            {
+                EditedDraft = "Bản nháp đã sửa.",
             });
 
             var ok = Assert.NotNull(result as OkObjectResult, "a 200 result");
-            var response = Assert.NotNull(
-                ok.Value as AiDescriptionTranslationResponse, "the response");
+            var body = Assert.NotNull(ok.Value as AiGenerationJobResponse, "the job DTO");
 
-            Assert.Equal("3", response.SchemaVersion, "the schema version");
-            Assert.Equal("Mo ta.", response.Description.Text, "the translated text");
-            Assert.Equal(AiStatuses.Unverified, response.Description.Verification.Status,
-                "the description stays unverified");
-            Assert.Equal(310, response.DescriptionSource.SourceTokenCount, "the source token count");
-            Assert.Equal(1, response.Warnings.Count, "the warnings");
+            Assert.Equal("Bản nháp đã sửa.", body.EditedDraft, "the persisted draft");
+            Assert.Equal(1, service.Drafts.Count, "the draft was forwarded");
+            Assert.Equal("Bản nháp đã sửa.", service.Drafts[0], "the draft text");
         });
 
-        TestRunner.Test(Suite, "An upstream failure is not converted into a successful response", async () =>
+        TestRunner.Test(Suite, "Save draft returns 409 when the job is not eligible", async () =>
         {
-            var service = new FakeAiDescriptionService
+            var service = new FakeAiGenerationJobService();
+            var controller = CreateController(service);
+
+            var job = FakeAiGenerationJobService.NewJob(OwnerId, AiGenerationJobStatuses.Failed);
+            service.JobToSaveDraft = null;
+            service.JobToGet = job;
+
+            var result = await controller.SaveDraft(job.Id, new AdminAiUpdateGenerationJobDraftRequest
             {
-                ExceptionToThrow = new ApiException(409, AiErrorMessages.UpstreamIdentityMismatch),
-            };
+                EditedDraft = "Bản nháp.",
+            });
 
-            var controller = CreateController(service, EnabledOptions());
-
-            var error = await Assert.ThrowsAsync<ApiException>(
-                () => controller.GenerateDescription(new AdminAiGenerateDescriptionRequest
-                {
-                    ProductName = "Aurora's Echo",
-                    SteamAppId = 440,
-                }),
-                "the upstream error propagates");
-
-            Assert.Equal(409, error.StatusCode, "the actionable status is preserved");
-            Assert.Equal(AiErrorMessages.UpstreamIdentityMismatch, error.Message, "the message");
+            var conflict = Assert.NotNull(result as ConflictObjectResult, "a 409 result");
+            Assert.Equal(409, conflict.StatusCode, "the status code");
         });
 
-        TestRunner.Test(Suite, "The caller's cancellation token reaches the service", async () =>
+        TestRunner.Test(Suite, "Save draft returns 404 when the job is absent or not owned", async () =>
         {
-            var service = new FakeAiDescriptionService();
-            var controller = CreateController(service, EnabledOptions());
+            var service = new FakeAiGenerationJobService();
+            var controller = CreateController(service);
 
-            using var cts = new CancellationTokenSource();
-            await controller.GenerateDescription(
-                new AdminAiGenerateDescriptionRequest
-                {
-                    ProductName = "Aurora's Echo",
-                    SteamAppId = 440,
-                },
-                cts.Token);
+            service.JobToSaveDraft = null;
+            service.JobToGet = null;
 
-            Assert.Equal(cts.Token, service.LastCancellationToken,
-                "the caller's token is forwarded, not replaced");
+            var result = await controller.SaveDraft(Guid.NewGuid(), new AdminAiUpdateGenerationJobDraftRequest
+            {
+                EditedDraft = "Bản nháp.",
+            });
+
+            var notFound = Assert.NotNull(result as NotFoundObjectResult, "a 404 result");
+            Assert.Equal(404, notFound.StatusCode, "the status code");
+        });
+
+        TestRunner.Test(Suite, "Save draft is owner-scoped", async () =>
+        {
+            var service = new FakeAiGenerationJobService();
+            var controller = CreateController(service);
+
+            var job = FakeAiGenerationJobService.NewJob(OwnerId, AiGenerationJobStatuses.Completed);
+            service.JobToSaveDraft = job;
+
+            await controller.SaveDraft(job.Id, new AdminAiUpdateGenerationJobDraftRequest
+            {
+                EditedDraft = "Bản nháp.",
+            });
+
+            Assert.Equal(OwnerId, service.OwnerIds[0], "the owner predicate is applied");
+        });
+
+        TestRunner.Test(Suite, "Save draft stays available when job processing is disabled", async () =>
+        {
+            var service = new FakeAiGenerationJobService();
+            var controller = CreateController(service, new AiGenerationJobOptions
+            {
+                Enabled = false,
+            });
+
+            var job = FakeAiGenerationJobService.NewJob(OwnerId, AiGenerationJobStatuses.Completed);
+            service.JobToSaveDraft = job;
+
+            var result = await controller.SaveDraft(job.Id, new AdminAiUpdateGenerationJobDraftRequest
+            {
+                EditedDraft = "Bản nháp.",
+            });
+
+            var ok = Assert.NotNull(result as OkObjectResult, "a 200 result");
+            Assert.NotNull(ok, "an existing draft can always be edited");
         });
     }
 
-    private static void RegisterNoPersistence()
+    // ── Cancel ───────────────────────────────────────────────────────────
+
+    private static void RegisterCancel()
     {
-        TestRunner.Test(Suite, "The controller never writes to the database", () =>
+        TestRunner.Test(Suite, "Cancelling a queued job returns 200 and reports it as already cancelled", async () =>
         {
-            var source = File.ReadAllText(ControllerSourcePath);
+            var service = new FakeAiGenerationJobService();
+            var controller = CreateController(service);
 
-            Assert.DoesNotContain(source, "SaveChanges",
-                "the controller must never save");
-            Assert.DoesNotContain(source, "_dbContext.Add",
-                "the controller must never add entities");
-            Assert.DoesNotContain(source, "_dbContext.Update",
-                "the controller must never update entities");
-            Assert.DoesNotContain(source, "_dbContext.Remove",
-                "the controller must never remove entities");
-            Assert.DoesNotContain(source, "DbContext",
-                "the controller must not depend on the database at all");
+            var job = FakeAiGenerationJobService.NewJob(OwnerId, AiGenerationJobStatuses.Cancelled);
+            service.CancellationToReturn = (job, true);
+
+            var result = await controller.CancelJob(job.Id);
+
+            var ok = Assert.NotNull(result as OkObjectResult, "a 200 result");
+            var body = Assert.NotNull(ok.Value as AdminAiCancelGenerationJobResponse, "the response");
+
+            Assert.True(body.AlreadyCancelled, "the job is already terminal cancelled");
+            Assert.Equal(AiGenerationJobStatuses.Cancelled, body.Status, "the status");
         });
 
-        TestRunner.Test(Suite, "The controller has no database dependency in its constructor", () =>
+        TestRunner.Test(Suite, "Cancelling a processing job returns 202 and reports the request", async () =>
         {
-            var constructor = typeof(AdminProductAiDescriptionController)
-                .GetConstructors()
-                .Single();
+            var service = new FakeAiGenerationJobService();
+            var controller = CreateController(service);
 
-            var parameterTypes = constructor.GetParameters()
-                .Select(p => p.ParameterType.Name)
-                .ToList();
+            var job = FakeAiGenerationJobService.NewJob(OwnerId, AiGenerationJobStatuses.Processing);
+            job.CancelRequested = true;
+            service.CancellationToReturn = (job, false);
 
-            Assert.False(
-                parameterTypes.Any(t => t.Contains("DbContext", StringComparison.OrdinalIgnoreCase)),
-                "the controller is a pure HTTP orchestrator");
+            var result = await controller.CancelJob(job.Id);
+
+            var accepted = Assert.NotNull(result as AcceptedResult, "a 202 result");
+            Assert.Equal(202, accepted.StatusCode, "the status code");
+
+            var body = Assert.NotNull(accepted.Value as AdminAiCancelGenerationJobResponse, "the response");
+            Assert.False(body.AlreadyCancelled, "the job is not terminal yet");
+            Assert.True(body.CancelRequested, "the request was recorded");
         });
 
-        TestRunner.Test(Suite, "The service has no database dependency", () =>
+        TestRunner.Test(Suite, "Cancelling a non-cancellable job returns 409", async () =>
         {
-            var constructor = typeof(ProductAiDescriptionService)
-                .GetConstructors()
-                .Single();
+            var service = new FakeAiGenerationJobService
+            {
+                ExceptionToThrow = new ApiException(409, "The job is not cancellable because it is Completed."),
+            };
+            var controller = CreateController(service);
 
-            var parameterTypes = constructor.GetParameters()
-                .Select(p => p.ParameterType.Name)
-                .ToList();
+            var error = await Assert.ThrowsAsync<ApiException>(
+                () => controller.CancelJob(Guid.NewGuid()),
+                "the service's conflict propagates");
 
-            Assert.False(
-                parameterTypes.Any(t => t.Contains("DbContext", StringComparison.OrdinalIgnoreCase)),
-                "the service is a pure HTTP transport client");
-            Assert.Contains(parameterTypes, "HttpClient", "it takes the typed HttpClient");
+            Assert.Equal(409, error.StatusCode, "the status code");
         });
 
-        TestRunner.Test(Suite, "The Steam App ID is not persisted anywhere", () =>
+        TestRunner.Test(Suite, "Cancelling is owner-scoped", async () =>
         {
-            // The App ID is a transient input to the translation. It is
-            // forwarded upstream and then dropped: it has no field in any
-            // persisted entity and no repository call.
-            var source = File.ReadAllText(ControllerSourcePath);
+            var service = new FakeAiGenerationJobService();
+            var controller = CreateController(service);
 
-            Assert.DoesNotContain(source, "IProductRepository",
-                "the controller takes no product repository");
-            Assert.DoesNotContain(source, "IProductService",
-                "the controller takes no product service");
+            var job = FakeAiGenerationJobService.NewJob(OwnerId);
+            service.CancellationToReturn = (job, true);
+
+            await controller.CancelJob(job.Id);
+
+            Assert.Equal(OwnerId, service.OwnerIds[0], "the owner predicate is applied");
         });
+
+        TestRunner.Test(Suite, "The retention window comes from the bounded job options", async () =>
+        {
+            var service = new FakeAiGenerationJobService();
+            var controller = CreateController(service, new AiGenerationJobOptions
+            {
+                Enabled = true,
+                RetentionHours = 48,
+            });
+
+            var job = FakeAiGenerationJobService.NewJob(OwnerId);
+            service.CancellationToReturn = (job, true);
+
+            await controller.CancelJob(job.Id);
+
+            Assert.Equal(1, service.Retentions.Count, "the retention was forwarded");
+            Assert.Equal(TimeSpan.FromHours(48), service.Retentions[0], "the retention window");
+        });
+
+        TestRunner.Test(Suite, "An out-of-range retention is clamped before it reaches the service", async () =>
+        {
+            var service = new FakeAiGenerationJobService();
+            var controller = CreateController(service, new AiGenerationJobOptions
+            {
+                Enabled = true,
+                RetentionHours = -5,
+            });
+
+            var job = FakeAiGenerationJobService.NewJob(OwnerId);
+            service.CancellationToReturn = (job, true);
+
+            await controller.CancelJob(job.Id);
+
+            Assert.Equal(
+                TimeSpan.FromHours(AiGenerationJobOptions.DefaultRetentionHours),
+                service.Retentions[0],
+                "a negative retention falls back to the default");
+        });
+
+        TestRunner.Test(Suite, "Cancellation stays available when job processing is disabled", async () =>
+        {
+            var service = new FakeAiGenerationJobService();
+            var controller = CreateController(service, new AiGenerationJobOptions
+            {
+                Enabled = false,
+            });
+
+            var job = FakeAiGenerationJobService.NewJob(OwnerId);
+            service.CancellationToReturn = (job, true);
+
+            var result = await controller.CancelJob(job.Id);
+
+            var ok = Assert.NotNull(result as OkObjectResult, "a 200 result");
+            Assert.NotNull(ok, "an existing job can always be cancelled");
+        });
+    }
+
+    // ── Retry ────────────────────────────────────────────────────────────
+
+    private static void RegisterRetry()
+    {
+        TestRunner.Test(Suite, "Retry returns 201 with the NEW job DTO", async () =>
+        {
+            var service = new FakeAiGenerationJobService();
+            var controller = CreateController(service);
+
+            var original = FakeAiGenerationJobService.NewJob(OwnerId, AiGenerationJobStatuses.Failed);
+            var replacement = FakeAiGenerationJobService.NewJob(OwnerId);
+            replacement.ReplacementJobId = original.Id;
+
+            service.JobToRetry = replacement;
+
+            var result = await controller.RetryJob(original.Id);
+
+            var created = Assert.NotNull(result as CreatedAtActionResult, "a 201 result");
+            Assert.Equal(201, created.StatusCode, "the status code");
+
+            var body = Assert.NotNull(created.Value as AiGenerationJobResponse, "the job DTO");
+            Assert.Equal(replacement.Id, body.Id, "the NEW job id");
+            Assert.Equal(original.Id, body.ReplacementJobId, "the new job points back at the old one");
+            Assert.NotEqual(original.Id, body.Id, "the old job is not reused");
+        });
+
+        TestRunner.Test(Suite, "Retry returns 503 when the effective switch is off", async () =>
+        {
+            var service = new FakeAiGenerationJobService();
+            var controller = CreateController(service, new AiGenerationJobOptions
+            {
+                Enabled = false,
+            });
+
+            var result = await controller.RetryJob(Guid.NewGuid());
+
+            var status = Assert.NotNull(result as ObjectResult, "a status-coded result");
+            Assert.Equal(503, status.StatusCode, "the status code");
+            Assert.Equal(0, service.OwnerIds.Count, "no job service call may be made");
+        });
+
+        TestRunner.Test(Suite, "Retry returns 503 when the master switch is off", async () =>
+        {
+            var service = new FakeAiGenerationJobService();
+            var controller = new AdminAiGenerationJobsController(
+                service,
+                new FakeCurrentUserService(OwnerId),
+                Options.Create(BuildJobOptions(masterEnabled: false, jobEnabled: true)),
+                NullLogger<AdminAiGenerationJobsController>.Instance);
+
+            var result = await controller.RetryJob(Guid.NewGuid());
+
+            var status = Assert.NotNull(result as ObjectResult, "a status-coded result");
+            Assert.Equal(503, status.StatusCode, "the master switch cannot be overridden");
+        });
+
+        TestRunner.Test(Suite, "Retrying a non-terminal job returns 409", async () =>
+        {
+            var service = new FakeAiGenerationJobService
+            {
+                ExceptionToThrow = new ApiException(409, "The job cannot be retried because it is Queued."),
+            };
+            var controller = CreateController(service);
+
+            var error = await Assert.ThrowsAsync<ApiException>(
+                () => controller.RetryJob(Guid.NewGuid()),
+                "the service's conflict propagates");
+
+            Assert.Equal(409, error.StatusCode, "the status code");
+        });
+
+        TestRunner.Test(Suite, "Retry is owner-scoped", async () =>
+        {
+            var service = new FakeAiGenerationJobService();
+            var controller = CreateController(service);
+
+            var original = FakeAiGenerationJobService.NewJob(OwnerId, AiGenerationJobStatuses.Failed);
+            service.JobToRetry = FakeAiGenerationJobService.NewJob(OwnerId);
+
+            await controller.RetryJob(original.Id);
+
+            Assert.Equal(OwnerId, service.OwnerIds[0], "the owner predicate is applied");
+            Assert.Equal(original.Id, service.JobIds[0], "the job id was forwarded");
+        });
+    }
+
+    // ── Ownership ────────────────────────────────────────────────────────
+
+    private static void RegisterOwnership()
+    {
+        TestRunner.Test(Suite, "Every data operation passes the authenticated owner id", async () =>
+        {
+            var service = new FakeAiGenerationJobService();
+            var controller = CreateController(service, ownerId: OtherOwnerId);
+
+            var job = FakeAiGenerationJobService.NewJob(OtherOwnerId);
+            service.JobToGet = job;
+            service.JobToSaveDraft = job;
+            service.CancellationToReturn = (job, true);
+            service.JobToRetry = job;
+
+            await controller.CreateJob(new AdminAiCreateGenerationJobRequest
+            {
+                ProductName = "Aurora's Echo",
+                SteamAppId = 440,
+            });
+            await controller.GetActiveJobs();
+            await controller.GetJob(job.Id);
+            await controller.SaveDraft(job.Id, new AdminAiUpdateGenerationJobDraftRequest
+            {
+                EditedDraft = "Bản nháp.",
+            });
+            await controller.CancelJob(job.Id);
+            await controller.RetryJob(job.Id);
+
+            Assert.Equal(6, service.OwnerIds.Count, "every operation was owner-scoped");
+            Assert.True(
+                service.OwnerIds.All(o => o == OtherOwnerId),
+                "every operation carried the authenticated owner id");
+        });
+
+        TestRunner.Test(Suite, "An unresolvable identity returns 401", async () =>
+        {
+            var service = new FakeAiGenerationJobService();
+            var controller = new AdminAiGenerationJobsController(
+                service,
+                new FakeCurrentUserService(),
+                Options.Create(BuildJobOptions(masterEnabled: true, jobEnabled: true)),
+                NullLogger<AdminAiGenerationJobsController>.Instance);
+
+            var result = await controller.GetActiveJobs();
+
+            var unauthorized = Assert.NotNull(result as UnauthorizedObjectResult, "a 401 result");
+            Assert.Equal(401, unauthorized.StatusCode, "the status code");
+            Assert.Equal(0, service.OwnerIds.Count, "no job service call may be made");
+        });
+    }
+
+    // ── Helpers ──────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// Collects every route the controller publishes, as
+    /// (method, template) pairs.
+    /// </summary>
+    private static List<(string Method, string Template)> CollectRoutes()
+    {
+        var routes = new List<(string, string)>();
+
+        foreach (var method in typeof(AdminAiGenerationJobsController)
+                     .GetMethods(BindingFlags.Public | BindingFlags.Instance))
+        {
+            foreach (var attribute in method.GetCustomAttributes<HttpMethodAttribute>())
+            {
+                routes.Add((attribute.HttpMethods.First(), attribute.Template ?? string.Empty));
+            }
+        }
+
+        return routes;
     }
 
     /// <summary>
-    /// The path to the controller source file, used for the
-    /// structural (source-level) assertions above.
+    /// Builds job options with the master switch set explicitly.
     /// </summary>
-    private static string ControllerSourcePath
+    private static AiGenerationJobOptions BuildJobOptions(bool masterEnabled, bool jobEnabled)
     {
-        get
+        var options = new AiGenerationJobOptions
         {
-            var directory = new DirectoryInfo(AppContext.BaseDirectory);
+            Enabled = jobEnabled,
+        };
 
-            while (directory is not null)
-            {
-                var candidate = Path.Combine(
-                    directory.FullName, "HotWaterGas_BE", "Controllers", "AdminProductAiDescriptionController.cs");
-                if (File.Exists(candidate))
-                {
-                    return candidate;
-                }
+        SetMasterSwitch(options, masterEnabled);
 
-                directory = directory.Parent;
-            }
+        return options;
+    }
 
-            throw new FileNotFoundException(
-                "Could not locate AdminProductAiDescriptionController.cs from " + AppContext.BaseDirectory);
-        }
+    /// <summary>
+    /// Sets the master switch on the options object.
+    /// </summary>
+    /// <remarks>
+    /// The property is deliberately non-public: in production it is
+    /// populated only by <c>AiGenerationJobOptionsSetup</c>, from the
+    /// shared master options. The test sets it through reflection so the
+    /// conjunction can be exercised without the DI container — and so the
+    /// production guarantee that the master value is not publicly
+    /// settable is not weakened by the test.
+    /// </remarks>
+    private static void SetMasterSwitch(AiGenerationJobOptions options, bool masterEnabled)
+    {
+        var property = typeof(AiGenerationJobOptions)
+            .GetProperty("MasterServiceEnabled", BindingFlags.NonPublic | BindingFlags.Instance);
+
+        Assert.NotNull(property, "the master switch is carried on the options type");
+        property!.SetValue(options, masterEnabled);
     }
 }

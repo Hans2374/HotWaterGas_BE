@@ -458,7 +458,7 @@ public static class AiServiceOptionsTests
 
             using var provider = services.BuildServiceProvider();
 
-            var service = provider.GetRequiredService<IProductAiDescriptionService>();
+            var service = provider.GetRequiredService<IProductAiDescriptionGenerator>();
             Assert.NotNull(service,
                 "the service is optional and must resolve even with no configuration");
         });
@@ -495,7 +495,7 @@ public static class AiServiceOptionsTests
 
             var shared = provider.GetRequiredService<IOptions<ProductAiDescriptionOptions>>().Value;
 
-            var aiService = provider.GetRequiredService<IProductAiDescriptionService>();
+            var aiService = provider.GetRequiredService<IProductAiDescriptionGenerator>();
             var steamService = provider.GetRequiredService<IProductSteamSearchService>();
 
             Assert.NotNull(aiService, "the AI service resolves");
@@ -507,7 +507,7 @@ public static class AiServiceOptionsTests
             // interface.
             var aiBaseAddress = provider
                 .GetRequiredService<IHttpClientFactory>()
-                .CreateClient(nameof(IProductAiDescriptionService))
+                .CreateClient(nameof(IProductAiDescriptionGenerator))
                 .BaseAddress;
             var steamBaseAddress = provider
                 .GetRequiredService<IHttpClientFactory>()
@@ -555,7 +555,7 @@ public static class AiServiceOptionsTests
             using var provider = services.BuildServiceProvider();
 
             var client = provider.GetRequiredService<IHttpClientFactory>()
-                .CreateClient(nameof(IProductAiDescriptionService));
+                .CreateClient(nameof(IProductAiDescriptionGenerator));
 
             Assert.Equal(60, client.Timeout.TotalSeconds,
                 "the AI client uses the shared connection timeout");

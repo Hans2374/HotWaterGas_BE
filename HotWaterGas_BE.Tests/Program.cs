@@ -32,6 +32,18 @@ public static class Program
         ControllerDecouplingTests.Register();
         SteamSearchTests.Register();
         JwtChallengeTests.Register();
+        AiGenerationJobPersistenceTests.Register();
+        AiGenerationJobOptionsTests.Register();
+        AiFailureClassificationTests.Register();
+        JobDtoContractTests.Register();
+        AiGenerationJobRoutingTests.Register();
+        AiGenerationWorkerLifecycleTests.Register();
+        AiGenerationWorkerDrainTests.Register();
+        AiGenerationHubTests.Register();
+        AiGenerationNotificationTests.Register();
+        AiGenerationJobCleanupTests.Register();
+        JobStateMachineTests.Register();
+        AiGenerationWorkerCancellationTests.Register();
 
         return await TestRunner.RunAsync();
     }

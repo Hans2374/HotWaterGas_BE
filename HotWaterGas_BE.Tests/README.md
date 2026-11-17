@@ -1,7 +1,10 @@
 # HotWaterGas_BE.Tests
 
-Offline automated tests for the backend, covering the AI description
-translation integration and the admin Steam Store Search.
+Offline automated tests for the backend: the AI description translation
+integration, the admin Steam Store Search, and the asynchronous AI
+generation job lifecycle (job persistence and state machine, worker
+lifecycle, drain and cancellation, the SignalR hub and notifications, job
+routing and configuration, and the S7 retention cleanup).
 
 ## Running the tests
 
@@ -9,8 +12,9 @@ The project is a **self-hosted console runner**, not a VSTest project.
 Run it with `dotnet run`:
 
 ```powershell
-# From the repository root (c:\Users\Admin\Desktop\HotWaterGas)
-dotnet run --project "HotWaterGas_BE\HotWaterGas_BE.Tests\HotWaterGas_BE.Tests.csproj"
+# From inside HotWaterGas_BE, so that global.json's pinned SDK band applies.
+cd C:\Users\Admin\Desktop\HotWaterGas\HotWaterGas_BE
+dotnet run --project ".\HotWaterGas_BE.Tests\HotWaterGas_BE.Tests.csproj"
 ```
 
 The process prints a per-test pass/fail report and exits with:
@@ -23,26 +27,43 @@ The process prints a per-test pass/fail report and exits with:
 This makes it usable as a CI gate:
 
 ```powershell
-dotnet run --project "HotWaterGas_BE\HotWaterGas_BE.Tests\HotWaterGas_BE.Tests.csproj"
+cd C:\Users\Admin\Desktop\HotWaterGas\HotWaterGas_BE
+dotnet run --project ".\HotWaterGas_BE.Tests\HotWaterGas_BE.Tests.csproj"
 if ($LASTEXITCODE -ne 0) { throw "Backend tests failed." }
 ```
 
 To build only:
 
 ```powershell
-dotnet build "HotWaterGas_BE\HotWaterGas_BE.Tests\HotWaterGas_BE.Tests.csproj"
+cd C:\Users\Admin\Desktop\HotWaterGas\HotWaterGas_BE
+dotnet build ".\HotWaterGas_BE.Tests\HotWaterGas_BE.Tests.csproj"
 ```
 
 ### The SDK pin
 
-`HotWaterGas_BE/global.json` pins SDK `8.0.204`, which is not installed
-on this machine (only `10.0.301` is). Building or running from **inside**
-`HotWaterGas_BE` therefore fails with `A compatible .NET SDK was not
-found`.
+`HotWaterGas_BE/global.json` pins SDK `8.0.204` with
+`rollForward: latestMinor`, so any installed **8.0.x** SDK satisfies the
+pin. The installed SDKs are:
 
-Run the commands from the **repository root** (`HotWaterGas\`), which is
-outside `global.json`'s scope. The projects still target `net8.0` and
-build against the installed `8.0.28` runtime and targeting packs.
+| SDK | Role |
+| --- | --- |
+| `8.0.427` | **Satisfies** the `8.0.204` pin. The effective SDK when the working directory is inside `HotWaterGas_BE`. |
+| `10.0.301` | Outside `global.json`'s scope. The effective SDK at the **repository root**. |
+
+Run the backend commands from **inside `HotWaterGas_BE`**. That is the
+directory `global.json` applies to, so the pinned `8.0.x` band is the one
+that builds the solution. Running from the repository root (`HotWaterGas\`)
+instead resolves to SDK `10.0.301`, which is **not** the pinned band.
+
+Verify which SDK is in effect before trusting a build:
+
+```powershell
+cd C:\Users\Admin\Desktop\HotWaterGas\HotWaterGas_BE
+dotnet --version        # -> 8.0.427
+```
+
+The projects target `net8.0`, and the `8.0.28` and `8.0.33` runtimes and
+targeting packs are installed.
 
 `global.json` is deliberately **not** modified to work around this.
 
@@ -92,6 +113,18 @@ the `[Fact]` attributes and the runner entry point need to change.
 | Decoupling | `ControllerDecouplingTests.cs` and `DecouplingTests.cs` | The description controller takes no retired dependency and activates with **no** legacy configuration present; the retired routes are absent; the compatibility alias route is present; no secret exposure; DI-container-level activation proof. |
 | AI service configuration | `AiServiceOptionsTests.cs` | The consolidated neutral model `ProductAiDescriptionOptions` and its canonical `Ai:Service` section: binding, the enabled/disabled behaviour, base-URL handling, internal-token handling (compared, never printed), timeout bounds, the deterministic per-setting precedence against the transitional legacy sections, the DI registrations (registered exactly once, shared by the description and Steam Search clients, Steam-specific timeout kept separate), and the retirement of the v1 options type. |
 | JWT challenge | `JwtChallengeTests.cs` | The production JWT bearer pipeline, booted as a real in-process Kestrel host: an expired token, a tampered token, a request with no `Authorization` header, and a valid token. |
+| AI generation job persistence | `AiGenerationJobPersistenceTests.cs` | The job entity and its schema: the column set, the CHECK constraints, the indexes, and the ownership of the `Users` relationship. |
+| AI job configuration | `AiGenerationJobOptionsTests.cs` | The `Ai:Job` section: defaults, clamping, the master/subordinate effective-switch truth table, and that the AI job switch never disables Steam search. |
+| Failure classification | `AiFailureClassificationTests.cs` | The upstream-failure classifier: the permanent/transient split, the envelope code, the status fallback, and the retry-versus-fail decision. |
+| Job API DTO contract | `JobDtoContractTests.cs` | The job API's request and response shapes, and their separation from the retired v1/v2 DTO types. |
+| AI job routing | `AiGenerationJobRoutingTests.cs` | The job controller's routes, its Admin-role requirement, and the absence of the retired synchronous generation endpoint. |
+| Worker lifecycle | `AiGenerationWorkerLifecycleTests.cs` | The worker's claim loop, the single global slot, the retry and backoff, the upstream call's own budget, and the shutdown drain. |
+| Worker drain lifecycle | `AiGenerationWorkerDrainTests.cs` | The graceful-drain path: the drain token is separate from the host stopping token, the drain completes or times out, and the terminal write precedes the slot release. |
+| AI generation hub | `AiGenerationHubTests.cs` | The SignalR hub: Admin-only authorization, the server-derived group identity, the minimal notification payload, and the hub-path-only query-token behaviour. |
+| AI generation notifications | `AiGenerationNotificationTests.cs` | That a notification is published only after a successful persistence, and that a failed notification changes neither the persisted state nor the worker's continuation. |
+| Retention cleanup | `AiGenerationJobCleanupTests.cs` | The S7 retention sweep: the eligibility predicate, the `NextAttemptAt IS NULL` protection, and the scoped-lifetime claim. |
+| Job state machine | `JobStateMachineTests.cs` | The legal and illegal job transitions, the terminal-never-reactivates invariant, and each transition's column side effects. |
+| Worker cancellation | `AiGenerationWorkerCancellationTests.cs` | Queued cancellation never reaches upstream, the terminal cancellation write precedes the slot release, and an aborted upstream call is a shutdown rather than a retry. |
 
 ## The JWT challenge tests
 
@@ -120,6 +153,41 @@ copying content to a stream.` — the dropped connection, reproduced.
 
 The host binds `127.0.0.1` on an OS-assigned port only. No external
 network, no database, and no other service is contacted.
+
+### The two accepted failures
+
+Two of the tests in this file **currently fail**, and have done so since
+before the asynchronous AI generation work began:
+
+```
+FAIL  an expired token yields a 401 JSON body and the connection is not dropped
+      HttpRequestException: Error while copying content to a stream.
+FAIL  a tampered token yields INVALID_TOKEN and the connection is not dropped
+      HttpRequestException: Error while copying content to a stream.
+```
+
+**Cause.** These two tests exercise the **non-hub** header-token path. On
+that path `OnAuthenticationFailed` writes the JSON error body, which
+*starts* the response, and then calls `context.NoResult()`. `NoResult()`
+suppresses the challenge but does **not** mark the challenge as handled, so
+the framework's challenge handler still assigns `Response.StatusCode` on a
+response that has already started. Kestrel rejects that with *"StatusCode
+cannot be set because the response has already started."*, and the client
+observes a dropped connection — exactly the symptom
+`HttpRequestException: Error while copying content to a stream.` reports.
+
+**Impact.** The failure is confined to the **response transport** on the
+non-hub path: the 401 status and the JSON error body are written, but the
+client sees the connection dropped instead of receiving them. It does not
+affect authentication decisions, the hub path, or any other route.
+
+**Status.** These are the two **accepted baseline failures**. The suite's
+result is therefore **483 tests — 481 passed, 2 failed** — and the runner
+exits `1`. They are deterministic, not flaky. The hub path does **not**
+have this defect: `OnAuthenticationFailed` parks the failure in
+`HttpContext.Items` and `OnChallenge` writes it exactly once with
+`HandleResponse()`, and the hub-path tests for an invalid and an expired
+query token both pass with a clean 401.
 
 ## Test isolation
 
@@ -233,16 +301,32 @@ sensitive can leak into the test output through these assertions.
 
 The guarantee above is backed by injection experiments, not only by
 inspection. The test suite was run with hostile environment variables
-injected into the process; in every case all 289 tests passed and no
+injected into the process; in every case the whole suite passed and no
 injected value reached the application configuration:
 
 | Injected variable | Class | Result |
 | --- | --- | --- |
-| `ConnectionStrings__Default`, `Cloudinary__ApiKey`, `Authentication__Google__ClientId` | application env-var source | 289/289 pass — no leak |
-| `ASPNETCORE_ConnectionStrings__Default`, `ASPNETCORE_Cloudinary__ApiKey` | host env-var source | 289/289 pass — no leak |
-| `DOTNET_ConnectionStrings__Default`, `DOTNET_Cloudinary__ApiKey` | application env-var source | 289/289 pass — no leak |
-| `ASPNETCORE_ENVIRONMENT=Production` | host env-var source | 289/289 pass — environment name stayed `Testing` |
-| `Jwt__Key=OVERRIDDEN-BY-ENV-VAR` | application env-var source | 289/289 pass — test signing key unchanged |
+| `ConnectionStrings__Default`, `Cloudinary__ApiKey`, `Authentication__Google__ClientId` | application env-var source | all pass — no leak |
+| `ASPNETCORE_ConnectionStrings__Default`, `ASPNETCORE_Cloudinary__ApiKey` | host env-var source | all pass — no leak |
+| `DOTNET_ConnectionStrings__Default`, `DOTNET_Cloudinary__ApiKey` | application env-var source | all pass — no leak |
+| `ASPNETCORE_ENVIRONMENT=Production` | host env-var source | all pass — environment name stayed `Testing` |
+| `Jwt__Key=OVERRIDDEN-BY-ENV-VAR` | application env-var source | all pass — test signing key unchanged |
+
+These injection experiments were last executed against the suite as it
+stood at that time, so the table above is a record of that run rather
+than a claim about the current suite size. The current suite size is
+**483 tests** (21 suites; 481 pass, and the 2 accepted JWT challenge
+failures are described under
+[The JWT challenge tests](#the-jwt-challenge-tests)).
+
+The guarantee does **not** rest on that experiment alone. The isolation
+guard `AssertNoProductionConfiguration` runs on **every** invocation of
+the suite — it asserts that the application configuration contains no
+`ConnectionStrings*`, `Cloudinary*` or `Authentication:Google*` key, that
+the enumeration is not vacuous (`Jwt:Key` and `Jwt:Issuer` must be
+present), and that nothing beyond `Jwt:*` is present at all. A leaked
+connection string therefore fails the suite directly, on every run, at
+whatever size the suite currently has.
 
 This does **not** prove that every conceivable host-level source is absent.
 It proves the specific guarantee that matters: the JWT test host loads no

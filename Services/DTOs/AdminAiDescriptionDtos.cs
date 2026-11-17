@@ -104,6 +104,22 @@ public static class AiWarningCodes
     /// The translation exceeded the hard ceiling and the call failed.
     /// </summary>
     public const string DescriptionOverCeiling = "description_over_ceiling";
+
+    /// <summary>
+    /// The translated text does not look sufficiently Vietnamese. A
+    /// statement about the **output**, measured on the text itself. The
+    /// translation is still delivered unchanged; the warning only asks
+    /// the administrator to review it.
+    /// </summary>
+    public const string OutputLanguageUnverified = "output_language_unverified";
+
+    /// <summary>
+    /// The translated text shows substantial mechanical repetition:
+    /// near-duplicate sentences, repeated phrase patterns, or a passage
+    /// copied verbatim from the English source. A statement about the
+    /// **output**. The text is still delivered unchanged.
+    /// </summary>
+    public const string OutputRepetitionDetected = "output_repetition_detected";
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -111,15 +127,31 @@ public static class AiWarningCodes
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// <summary>
-/// Admin payload accepted by the generation route.
+/// The upstream generation request — the product name of record and the
+/// asserted Steam App ID.
 /// </summary>
 /// <remarks>
 /// <para>
-/// The contract is deliberately minimal. The English description is
-/// retrieved from Steam by the Python service, so the caller never
-/// supplies the text to be translated — which means a caller cannot
-/// smuggle an instruction into the source that is about to be
-/// translated.
+/// <b>This used to be the synchronous controller's request.</b> The
+/// synchronous route is gone, and with it the browser-facing request DTO
+/// that drove it. What remains here is the <b>internal</b> request the
+/// worker hands to the upstream call: the same two fields, in the same
+/// shape, but no longer a browser contract.
+/// </para>
+/// <para>
+/// The browser-facing creation contract is
+/// <see cref="AdminAiCreateGenerationJobRequest"/>, which carries the
+/// operation type and the target product as well. The browser's job
+/// request is never serialised to the wire in this shape — the browser
+/// talks to the job API, and the job row is what the worker reads.
+/// </para>
+/// <para>
+/// <b>The Python-facing serialization contract is unchanged.</b> The
+/// property names are still <c>product_name</c> and <c>steam_app_id</c> on
+/// the wire, because the same
+/// <see cref="System.Text.Json.JsonSerializerOptions"/> with
+/// <c>SnakeCaseLower</c> is used to serialise this type to the Python
+/// service.
 /// </para>
 /// <para>
 /// The Steam App ID is <b>asserted by the caller</b>. It is never
@@ -137,8 +169,8 @@ public class AdminAiGenerateDescriptionRequest
     public string ProductName { get; set; } = string.Empty;
 
     /// <summary>
-    /// Optional Steam App ID. Transient: it is never persisted and has
-    /// no database destination. Python validates it as an integer in the
+    /// Optional Steam App ID. Transient: it is never persisted by the
+    /// upstream integration. Python validates it as an integer in the
     /// range 1–2,147,483,647.
     /// </summary>
     public int? SteamAppId { get; set; }
@@ -224,6 +256,19 @@ public static class AiErrorMessages
     /// <summary>The Steam app could not be retrieved, or published no description.</summary>
     public const string UpstreamRetrievalFailed =
         "The Steam description could not be retrieved for this App ID. Please check it and try again.";
+
+    /// <summary>
+    /// The Steam app resolved but published no description to translate.
+    /// </summary>
+    /// <remarks>
+    /// A permanent condition, distinct from an upstream outage: the Steam
+    /// store answered, the App ID resolved and the identity check passed,
+    /// but the app has no description text. The message therefore names
+    /// the real cause instead of telling the admin to try again later.
+    /// </remarks>
+    public const string SteamNoDescription =
+        "This Steam app does not publish a description that can be translated. " +
+        "Please choose a different App ID.";
 
     /// <summary>The request exceeded the upstream size limit.</summary>
     public const string UpstreamRequestTooLarge =

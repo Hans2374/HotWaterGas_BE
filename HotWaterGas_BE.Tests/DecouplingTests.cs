@@ -19,7 +19,8 @@ namespace HotWaterGas_BE.Tests;
 /// <para>
 /// The AI description generation is one feature slice. The earlier v1, v2
 /// and v3 slices were retired, together with the Python endpoints they
-/// targeted. These tests pin the consequences of that consolidation.
+/// targeted, and the synchronous generation controller was retired with
+/// them. These tests pin the consequences of that consolidation.
 /// </para>
 /// <para>
 /// No database is contacted, no socket is opened, no configuration file
@@ -43,17 +44,18 @@ public static class DecouplingTests
         RegisterItIsIndependent();
         RegisterItActivatesInTheContainer();
         RegisterItFailsClosed();
+        RegisterTheSynchronousRouteIsGone();
     }
 
     private static void RegisterThereIsExactlyOneImplementation()
     {
         TestRunner.Test(Suite, "There is exactly one AI description service implementation", () =>
         {
-            var assembly = typeof(IProductAiDescriptionService).Assembly;
+            var assembly = typeof(IProductAiDescriptionGenerator).Assembly;
 
             var implementations = assembly
                 .GetTypes()
-                .Where(t => typeof(IProductAiDescriptionService).IsAssignableFrom(t))
+                .Where(t => typeof(IProductAiDescriptionGenerator).IsAssignableFrom(t))
                 .Where(t => !t.IsInterface && !t.IsAbstract)
                 .Select(t => t.FullName)
                 .ToList();
@@ -62,9 +64,9 @@ public static class DecouplingTests
                 "exactly one implementation must exist, found: " + string.Join(", ", implementations));
         });
 
-        TestRunner.Test(Suite, "There is exactly one AI description controller", () =>
+        TestRunner.Test(Suite, "There is exactly one AI job controller", () =>
         {
-            var assembly = typeof(AdminProductAiDescriptionController).Assembly;
+            var assembly = typeof(AdminAiGenerationJobsController).Assembly;
 
             var controllers = assembly
                 .GetTypes()
@@ -77,25 +79,27 @@ public static class DecouplingTests
                 "exactly one AI controller must exist, found: " + string.Join(", ", controllers));
         });
 
-        TestRunner.Test(Suite, "The AI service interface exposes exactly one method", () =>
+        TestRunner.Test(Suite, "The AI service interface exposes exactly the two documented members", () =>
         {
-            var methods = typeof(IProductAiDescriptionService)
+            var methods = typeof(IProductAiDescriptionGenerator)
                 .GetMethods()
                 .Where(m => !m.IsSpecialName)
                 .Select(m => m.Name)
+                .OrderBy(n => n, StringComparer.Ordinal)
                 .ToList();
 
-            Assert.Equal(1, methods.Count,
-                "one contract, one method, found: " + string.Join(", ", methods));
-            Assert.Equal("GenerateDescriptionAsync", methods[0], "the contract method");
+            Assert.Equal(2, methods.Count,
+                "the upstream call and the classification helper, found: " + string.Join(", ", methods));
+            Assert.Contains(methods, "GenerateDescriptionAsync", "the upstream call");
+            Assert.Contains(methods, "ClassifyFailure", "the HTTP-free classification helper");
         });
     }
 
     private static void RegisterItIsIndependent()
     {
-        TestRunner.Test(Suite, "The controller takes only the shared AI dependencies", () =>
+        TestRunner.Test(Suite, "The service implementation takes only the shared AI dependencies", () =>
         {
-            var constructor = typeof(AdminProductAiDescriptionController)
+            var constructor = typeof(ProductAiDescriptionService)
                 .GetConstructors()
                 .Single();
 
@@ -105,26 +109,22 @@ public static class DecouplingTests
 
             Assert.True(
                 parameterTypes.Contains(typeof(IOptions<ProductAiDescriptionOptions>)),
-                "the controller takes the shared, neutral AI service options");
-            Assert.True(
-                parameterTypes.Contains(typeof(IProductAiDescriptionService)),
-                "the controller takes the single AI service");
+                "the service takes the shared, neutral AI service options");
 
-            // The controller must never take a database context: it is a
-            // pure HTTP orchestrator that returns a translation for review.
-            // The check is on the type NAME, so the projection is by name.
+            // The service must never take a database context: it is a
+            // pure HTTP transport client.
             var parameterTypeNames = parameterTypes
                 .Select(t => t.Name)
                 .ToList();
 
             Assert.False(
                 parameterTypeNames.Any(t => t.Contains("DbContext", StringComparison.OrdinalIgnoreCase)),
-                "the controller must not take a database context");
+                "the service must not take a database context");
         });
 
-        TestRunner.Test(Suite, "The controller has no source-level reference to a retired implementation", () =>
+        TestRunner.Test(Suite, "The service has no source-level reference to a retired implementation", () =>
         {
-            var code = StripComments(File.ReadAllText(ControllerSourcePath));
+            var code = StripComments(File.ReadAllText(ServiceSourcePath));
 
             foreach (var retired in new[]
                      {
@@ -135,21 +135,24 @@ public static class DecouplingTests
                      })
             {
                 Assert.DoesNotContain(code, retired,
-                    $"the controller must not reference the retired type {retired}");
+                    $"the service must not reference the retired type {retired}");
             }
 
             Assert.Contains(code, "ProductAiDescriptionOptions",
-                "the controller reads the shared, neutral AI service options");
+                "the service reads the shared, neutral AI service options");
         });
 
-        TestRunner.Test(Suite, "The controller never reads or logs a configuration value", () =>
+        TestRunner.Test(Suite, "The service never reads or logs a configuration value it must not leak", () =>
         {
-            var code = StripComments(File.ReadAllText(ControllerSourcePath));
+            var code = StripComments(File.ReadAllText(ServiceSourcePath));
 
-            Assert.DoesNotContain(code, "InternalToken",
-                "no controller reads or logs the internal token");
-            Assert.DoesNotContain(code, "options.BaseUrl",
-                "no controller reads or logs the base URL");
+            // The service legitimately reads the token to send it upstream,
+            // but it must never write it to a log line. The assertion is
+            // on the log statements, not on the whole file.
+            Assert.DoesNotContain(code, "InternalToken={Token}",
+                "the internal token is never written to a log line");
+            Assert.DoesNotContain(code, "InternalToken={",
+                "the internal token is never written to a log line");
         });
     }
 
@@ -163,12 +166,12 @@ public static class DecouplingTests
     /// </remarks>
     private static void RegisterItActivatesInTheContainer()
     {
-        TestRunner.Test(Suite, "The DI container can activate the controller", () =>
+        TestRunner.Test(Suite, "The DI container can activate the job controller", () =>
         {
             var services = new ServiceCollection();
 
             services.AddOptions();
-            services.AddHttpClient<IProductAiDescriptionService, ProductAiDescriptionService>(
+            services.AddHttpClient<IProductAiDescriptionGenerator, ProductAiDescriptionService>(
                 (sp, client) =>
                 {
                     var options = sp.GetRequiredService<IOptions<ProductAiDescriptionOptions>>().Value;
@@ -179,18 +182,20 @@ public static class DecouplingTests
                     }
                 });
             services.AddLogging();
+            services.AddSingleton<ICurrentUserService>(new FakeCurrentUserService());
+            services.AddScoped<IAiGenerationJobService, FakeAiGenerationJobService>();
 
             // Controllers are discovered by the MVC framework in the
             // real host; they are registered explicitly here so the
             // container can be asked for them.
-            services.AddScoped<AdminProductAiDescriptionController>();
+            services.AddScoped<AdminAiGenerationJobsController>();
 
             using var provider = services.BuildServiceProvider();
 
-            var controller = provider.GetRequiredService<AdminProductAiDescriptionController>();
+            var controller = provider.GetRequiredService<AdminAiGenerationJobsController>();
             Assert.NotNull(controller, "the controller activates from the container");
 
-            var service = provider.GetRequiredService<IProductAiDescriptionService>();
+            var service = provider.GetRequiredService<IProductAiDescriptionGenerator>();
             Assert.NotNull(service, "the service resolves from the container");
         });
 
@@ -198,12 +203,12 @@ public static class DecouplingTests
         {
             var services = new ServiceCollection();
             services.AddOptions();
-            services.AddHttpClient<IProductAiDescriptionService, ProductAiDescriptionService>();
+            services.AddHttpClient<IProductAiDescriptionGenerator, ProductAiDescriptionService>();
             services.AddLogging();
 
             using var provider = services.BuildServiceProvider();
 
-            var service = provider.GetRequiredService<IProductAiDescriptionService>();
+            var service = provider.GetRequiredService<IProductAiDescriptionGenerator>();
             Assert.NotNull(service,
                 "the service is optional and must resolve even with no configuration");
         });
@@ -243,25 +248,65 @@ public static class DecouplingTests
             Assert.Equal(503, error.StatusCode, "the misconfiguration status is a controlled 503");
             Assert.Equal(AiErrorMessages.FeatureDisabled, error.Message, "the canned message");
         });
+    }
 
-        TestRunner.Test(Suite, "The endpoint reaches its feature-disabled handling without configuration", async () =>
+    /// <summary>
+    /// D1 / D-K — the retired synchronous generation route must not exist.
+    /// </summary>
+    /// <remarks>
+    /// This is the <b>inverted</b> form of the old assertion. The old
+    /// suite asserted that the retired <c>v2</c> route had not come back.
+    /// The stronger, permanent guard is that <b>no</b> controller in the
+    /// assembly claims either of the two former synchronous routes.
+    /// </remarks>
+    private static void RegisterTheSynchronousRouteIsGone()
+    {
+        TestRunner.Test(Suite, "The synchronous generation route must not exist", () =>
         {
-            var service = new FakeAiDescriptionService();
-            var controller = new AdminProductAiDescriptionController(
-                service,
-                Options.Create(new ProductAiDescriptionOptions { Enabled = false }),
-                NullLogger<AdminProductAiDescriptionController>.Instance);
+            var assembly = typeof(AdminAiGenerationJobsController).Assembly;
 
-            var result = await controller.GenerateDescription(new AdminAiGenerateDescriptionRequest
-            {
-                ProductName = "Aurora's Echo",
-                SteamAppId = 440,
-            });
+            var generationRoutes = assembly
+                .GetTypes()
+                .Where(t => typeof(Microsoft.AspNetCore.Mvc.ControllerBase).IsAssignableFrom(t))
+                .SelectMany(t => t.GetMethods())
+                .SelectMany(m => m.GetCustomAttributes<Microsoft.AspNetCore.Mvc.Routing.HttpMethodAttribute>())
+                .Select(a => a.Template ?? string.Empty)
+                .Where(t => t.Contains("generate-description", StringComparison.OrdinalIgnoreCase))
+                .ToList();
 
-            var status = Assert.NotNull(result as Microsoft.AspNetCore.Mvc.ObjectResult,
-                "a status-coded result");
-            Assert.Equal(503, status.StatusCode, "the feature-disabled status is returned");
-            Assert.Equal(0, service.CallCount, "the upstream service must not be reached");
+            Assert.Equal(0, generationRoutes.Count,
+                "no controller may claim a synchronous generation route: "
+                + string.Join(", ", generationRoutes));
+        });
+
+        TestRunner.Test(Suite, "The retired synchronous controller type is gone", () =>
+        {
+            var assembly = typeof(AdminAiGenerationJobsController).Assembly;
+
+            var retired = assembly
+                .GetTypes()
+                .Where(t => t.Name == "AdminProductAiDescriptionController")
+                .Select(t => t.FullName)
+                .ToList();
+
+            Assert.Equal(0, retired.Count,
+                "the synchronous generation controller must not come back: "
+                + string.Join(", ", retired));
+        });
+
+        TestRunner.Test(Suite, "The retired synchronous service interface type is gone", () =>
+        {
+            var assembly = typeof(AdminAiGenerationJobsController).Assembly;
+
+            var retired = assembly
+                .GetTypes()
+                .Where(t => t.Name == "IProductAiDescriptionService")
+                .Select(t => t.FullName)
+                .ToList();
+
+            Assert.Equal(0, retired.Count,
+                "the synchronous generation interface must not come back: "
+                + string.Join(", ", retired));
         });
     }
 
@@ -278,11 +323,11 @@ public static class DecouplingTests
             System.Text.RegularExpressions.RegexOptions.Multiline);
     }
 
-    /// <summary>The path to the AI controller source file.</summary>
-    private static string ControllerSourcePath => FindSource("AdminProductAiDescriptionController.cs");
+    /// <summary>The path to the AI service source file.</summary>
+    private static string ServiceSourcePath => FindSource("ProductAiDescriptionService.cs");
 
     /// <summary>
-    /// Walks up from the test binary to find a controller source file.
+    /// Walks up from the test binary to find a source file.
     /// </summary>
     private static string FindSource(string fileName)
     {
@@ -291,7 +336,14 @@ public static class DecouplingTests
         while (directory is not null)
         {
             var candidate = Path.Combine(
-                directory.FullName, "HotWaterGas_BE", "Controllers", fileName);
+                directory.FullName, "Services", "Implementations", fileName);
+            if (File.Exists(candidate))
+            {
+                return candidate;
+            }
+
+            candidate = Path.Combine(
+                directory.FullName, "Services", fileName);
             if (File.Exists(candidate))
             {
                 return candidate;

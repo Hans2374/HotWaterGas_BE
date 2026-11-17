@@ -14,14 +14,14 @@ namespace HotWaterGas_BE.Controllers;
 /// <remarks>
 /// <para>
 /// <b>Why this controller is separate from
-/// <see cref="AdminProductAiDescriptionController"/>.</b> The two
+/// <see cref="AdminAiGenerationJobsController"/>.</b> The two
 /// integrations are independent: they have independent service
 /// contracts, independent
 /// DTOs, independent enable switches and independent upstream routes.
 /// Keeping the search action on its own controller means the search
 /// integration can be activated — and can reach its own feature-disabled
 /// handling — without any AI description configuration being present,
-/// and without the generation controller being touched.
+/// and without the job controller being touched.
 /// </para>
 /// <para>
 /// <b>What the endpoint does not do.</b> A Steam search result is a

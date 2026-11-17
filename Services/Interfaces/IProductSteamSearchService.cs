@@ -9,7 +9,7 @@ namespace Services.Interfaces;
 /// </summary>
 /// <remarks>
 /// <para>
-/// This is a sibling of <see cref="IProductAiDescriptionService"/>, not
+/// This is a sibling of <see cref="IProductAiDescriptionGenerator"/>, not
 /// a replacement and not an extension of it. It has its own interface,
 /// its own implementation, its own DTOs and its own upstream route. The
 /// generation service and its contract are unchanged.

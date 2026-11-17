@@ -4,14 +4,14 @@ using Services.Interfaces;
 namespace HotWaterGas_BE.Tests;
 
 /// <summary>
-/// A recording stand-in for <see cref="IProductAiDescriptionService"/>.
+/// A recording stand-in for <see cref="IProductAiDescriptionGenerator"/>.
 /// </summary>
 /// <remarks>
 /// It never contacts anything. It records what it was asked to do, so a
 /// test can assert exactly when the upstream service was reached and
 /// what payload it received.
 /// </remarks>
-public sealed class FakeAiDescriptionService : IProductAiDescriptionService
+public sealed class FakeAiDescriptionService : IProductAiDescriptionGenerator
 {
     /// <summary>The requests the service was asked to handle.</summary>
     public List<AdminAiGenerateDescriptionRequest> Requests { get; } = new();
@@ -28,6 +28,12 @@ public sealed class FakeAiDescriptionService : IProductAiDescriptionService
     /// <summary>The cancellation token the caller supplied, if any.</summary>
     public CancellationToken LastCancellationToken { get; private set; }
 
+    /// <summary>
+    /// The classification the service returns. When <c>null</c>, the real
+    /// classifier is used.
+    /// </summary>
+    public AiUpstreamFailure? ClassificationToReturn { get; set; }
+
     public Task<AiDescriptionTranslationResponse> GenerateDescriptionAsync(
         AdminAiGenerateDescriptionRequest request,
         CancellationToken cancellationToken = default)
@@ -42,4 +48,8 @@ public sealed class FakeAiDescriptionService : IProductAiDescriptionService
 
         return Task.FromResult(Response);
     }
+
+    public AiUpstreamFailure ClassifyFailure(int status, string? envelopeCode) =>
+        ClassificationToReturn
+        ?? AiUpstreamFailureClassifier.ClassifyFromCode(status, envelopeCode);
 }

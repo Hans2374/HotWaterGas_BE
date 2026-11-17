@@ -4,11 +4,14 @@ using System.Net.Http.Headers;
 using System.Security.Claims;
 using System.Text;
 using HotWaterGas_BE.Config;
+using HotWaterGas_BE.Hubs;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.SignalR;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -128,6 +131,204 @@ public static class JwtChallengeTests
                 Assert.Equal(200, (int)response.StatusCode, "the request is authorized");
                 Assert.Contains(body, "protected-endpoint-reached", "the endpoint was reached");
             });
+
+        RegisterHubQueryTokenTests();
+    }
+
+    // ---------------------------------------------------------------------
+    // D8 — the hub-path-restricted query token
+    // ---------------------------------------------------------------------
+
+    /// <summary>
+    /// The D8 regression tests: the query token is accepted on the hub
+    /// path and nowhere else, and it never appears in a response or a
+    /// log.
+    /// </summary>
+    private static void RegisterHubQueryTokenTests()
+    {
+        TestRunner.Test(
+            "JWT challenge",
+            "a valid query token authenticates on the hub path",
+            async () =>
+            {
+                await using var server = await JwtServer.StartAsync();
+                using var client = server.CreateClient();
+
+                string token = server.CreateValidToken();
+
+                // No Authorization header at all: the ONLY credential on
+                // the request is the query parameter.
+                using var response = await client.GetAsync(
+                    $"{AiGenerationHub.RoutePath}?access_token={Uri.EscapeDataString(token)}");
+
+                // The hub's WebSocket endpoint rejects a plain HTTP GET
+                // with "the request is not a WebSocket upgrade" — but it
+                // does so only AFTER authentication has succeeded. A 401
+                // here would mean the query token was not accepted.
+                Assert.NotEqual(401, (int)response.StatusCode,
+                    "the query token authenticated the request");
+            });
+
+        TestRunner.Test(
+            "JWT challenge",
+            "an invalid query token on the hub path yields a clean 401",
+            async () =>
+            {
+                await using var server = await JwtServer.StartAsync();
+                using var client = server.CreateClient();
+
+                string token = server.CreateTamperedToken();
+
+                using var response = await client.GetAsync(
+                    $"{AiGenerationHub.RoutePath}?access_token={Uri.EscapeDataString(token)}");
+                string body = await response.Content.ReadAsStringAsync();
+
+                // A clean 401 with the JSON body — not a dropped
+                // connection, and not a 500.
+                Assert.Equal(401, (int)response.StatusCode, "the response is a clean 401");
+                Assert.Contains(body, "INVALID_TOKEN", "the invalid-token error code is returned");
+                Assert.DoesNotContain(token, body, "the response body carries no token");
+            });
+
+        TestRunner.Test(
+            "JWT challenge",
+            "an expired query token on the hub path yields a clean 401",
+            async () =>
+            {
+                await using var server = await JwtServer.StartAsync();
+                using var client = server.CreateClient();
+
+                string token = server.CreateExpiredToken();
+
+                using var response = await client.GetAsync(
+                    $"{AiGenerationHub.RoutePath}?access_token={Uri.EscapeDataString(token)}");
+                string body = await response.Content.ReadAsStringAsync();
+
+                Assert.Equal(401, (int)response.StatusCode, "the response is a clean 401");
+                Assert.Contains(body, "TOKEN_EXPIRED", "the expired-token error code is returned");
+            });
+
+        TestRunner.Test(
+            "JWT challenge",
+            "a query token on a non-hub path is ignored",
+            async () =>
+            {
+                await using var server = await JwtServer.StartAsync();
+                using var client = server.CreateClient();
+
+                string token = server.CreateValidToken();
+
+                // The same query parameter, on a route that is not the
+                // hub. It must be ignored completely.
+                using var response = await client.GetAsync(
+                    $"/api/protected?access_token={Uri.EscapeDataString(token)}");
+                string body = await response.Content.ReadAsStringAsync();
+
+                Assert.Equal(401, (int)response.StatusCode, "the query token did not authenticate");
+                Assert.Contains(body, "AUTH_REQUIRED",
+                    "the missing-credentials error code is returned, so the query token was ignored");
+            });
+
+        TestRunner.Test(
+            "JWT challenge",
+            "the header path is unchanged on a non-hub route that also carries a query token",
+            async () =>
+            {
+                await using var server = await JwtServer.StartAsync();
+                using var client = server.CreateClient();
+
+                string valid = server.CreateValidToken();
+                string tampered = server.CreateTamperedToken();
+
+                // A valid header and a tampered query token. The header
+                // path is authoritative, and the query token is ignored.
+                client.DefaultRequestHeaders.Authorization =
+                    new AuthenticationHeaderValue("Bearer", valid);
+
+                using var response = await client.GetAsync(
+                    $"/api/protected?access_token={Uri.EscapeDataString(tampered)}");
+                string body = await response.Content.ReadAsStringAsync();
+
+                Assert.Equal(200, (int)response.StatusCode, "the header path still authenticates");
+                Assert.Contains(body, "protected-endpoint-reached", "the endpoint was reached");
+            });
+
+        TestRunner.Test(
+            "JWT challenge",
+            "a query token never appears in the response body",
+            async () =>
+            {
+                await using var server = await JwtServer.StartAsync();
+                using var client = server.CreateClient();
+
+                string token = server.CreateValidToken();
+
+                using var response = await client.GetAsync(
+                    $"{AiGenerationHub.RoutePath}?access_token={Uri.EscapeDataString(token)}");
+                string body = await response.Content.ReadAsStringAsync();
+
+                Assert.DoesNotContain(token, body, "the response body carries no token");
+            });
+
+        TestRunner.Test(
+            "JWT challenge",
+            "a query token never appears in the application logs",
+            async () =>
+            {
+                var logs = new List<string>();
+                var logLock = new object();
+
+                await using var server = await JwtServer.StartAsync(logs, logLock);
+                using var client = server.CreateClient();
+
+                string token = server.CreateValidToken();
+
+                using var response = await client.GetAsync(
+                    $"{AiGenerationHub.RoutePath}?access_token={Uri.EscapeDataString(token)}");
+
+                // Give any buffered log writes a moment to land.
+                await Task.Delay(250);
+
+                string[] captured;
+                lock (logLock)
+                {
+                    captured = logs.ToArray();
+                }
+
+                Assert.True(captured.Length > 0,
+                    "the test host actually produced log output to inspect");
+
+                foreach (string line in captured)
+                {
+                    Assert.DoesNotContain(token, line,
+                        "no log line carries the token");
+                }
+
+                // The URL is not in the logs either — the guard removes
+                // the URL-bearing hosting diagnostics entirely.
+                Assert.False(
+                    captured.Any(line => line.Contains("Request starting", StringComparison.Ordinal)),
+                    "the URL-bearing hosting diagnostics are suppressed");
+            });
+
+        TestRunner.Test(
+            "JWT challenge",
+            "the query token is removed from the request's query string",
+            async () =>
+            {
+                await using var server = await JwtServer.StartAsync();
+                using var client = server.CreateClient();
+
+                string token = server.CreateValidToken();
+
+                // The endpoint echoes the query string it observed. The
+                // token must not be in it any more.
+                using var response = await client.GetAsync(
+                    $"/api/echo-query?access_token={Uri.EscapeDataString(token)}&keep=me");
+                string body = await response.Content.ReadAsStringAsync();
+
+                Assert.DoesNotContain(token, body, "the token was removed from the query string");
+            });
     }
 
     /// <summary>
@@ -148,7 +349,17 @@ public static class JwtChallengeTests
         public string BaseAddress { get; }
 
         /// <summary>Boot the host on an ephemeral loopback port.</summary>
-        public static async Task<JwtServer> StartAsync()
+        public static async Task<JwtServer> StartAsync() =>
+            await StartAsync(capturedLogs: null, logLock: null);
+
+        /// <summary>
+        /// Boot the host, capturing every log line it produces.
+        /// </summary>
+        /// <param name="capturedLogs">The list the log lines are written to.</param>
+        /// <param name="logLock">The lock that guards the list.</param>
+        public static async Task<JwtServer> StartAsync(
+            List<string>? capturedLogs,
+            object? logLock)
         {
             // ── Explicit test-only configuration ─────────────────────────────────
             //
@@ -193,7 +404,20 @@ public static class JwtChallengeTests
             // Silence the host's own logging so the test output stays readable,
             // but keep the authentication events available at warning level.
             builder.Logging.ClearProviders();
-            builder.Logging.SetMinimumLevel(LogLevel.Warning);
+
+            if (capturedLogs is not null && logLock is not null)
+            {
+                // The test host captures the log lines so that the token
+                // confidentiality regression is observable.
+                builder.Logging.AddProvider(new CapturingLoggerProvider(capturedLogs, logLock));
+            }
+
+            builder.Logging.SetMinimumLevel(LogLevel.Debug);
+
+            // The same guard the deployed application applies: the
+            // hosting diagnostics' URL-bearing lines are suppressed, so
+            // the hub's access token can never reach the logs.
+            RequestUrlLoggingGuard.SuppressRequestUrlLogging(builder.Logging);
 
             builder.WebHost.ConfigureKestrel(options =>
             {
@@ -218,9 +442,11 @@ public static class JwtChallengeTests
                 ["Jwt:AccessTokenExpiryMinutes"] = "60",
             });
 
-            // The production wiring — this is where OnAuthenticationFailed and
-            // OnChallenge are installed. Nothing is re-implemented here.
+            // The production wiring — this is where OnMessageReceived and
+            // OnAuthenticationFailed and OnChallenge are installed. Nothing
+            // is re-implemented here.
             builder.Services.AddJwtAuthentication(builder.Configuration);
+            builder.Services.AddSignalR();
 
             var app = builder.Build();
 
@@ -240,6 +466,18 @@ public static class JwtChallengeTests
 
             app.MapGet("/api/protected", () => "protected-endpoint-reached")
                .RequireAuthorization();
+
+            // The hub's route, so the query-token behaviour can be
+            // observed on it. It is mapped after the authentication and
+            // authorization middleware, exactly as in Program.cs.
+            app.MapHub<AiGenerationHub>(AiGenerationHub.RoutePath);
+
+            // An endpoint that echoes the query string it observed, so
+            // the redaction of the access_token can be asserted.
+            app.MapGet("/api/echo-query", (HttpContext context) =>
+                context.Request.QueryString.HasValue
+                    ? context.Request.QueryString.Value!
+                    : string.Empty);
 
             await app.StartAsync();
 
@@ -399,6 +637,74 @@ public static class JwtChallengeTests
         {
             await _app.StopAsync();
             await _app.DisposeAsync();
+        }
+    }
+
+    /// <summary>
+    /// A logger provider that records every line the test host writes.
+    /// </summary>
+    /// <remarks>
+    /// It exists so that the token-confidentiality regression is
+    /// observable: the test can assert that the access token never
+    /// reaches a log line.
+    /// </remarks>
+    private sealed class CapturingLoggerProvider : ILoggerProvider
+    {
+        private readonly List<string> _lines;
+        private readonly object _gate;
+
+        public CapturingLoggerProvider(List<string> lines, object gate)
+        {
+            _lines = lines;
+            _gate = gate;
+        }
+
+        public ILogger CreateLogger(string categoryName) =>
+            new CapturingLogger(categoryName, _lines, _gate);
+
+        public void Dispose()
+        {
+        }
+    }
+
+    /// <summary>
+    /// A logger that records its formatted lines.
+    /// </summary>
+    private sealed class CapturingLogger : ILogger
+    {
+        private readonly string _category;
+        private readonly List<string> _lines;
+        private readonly object _gate;
+
+        public CapturingLogger(string category, List<string> lines, object gate)
+        {
+            _category = category;
+            _lines = lines;
+            _gate = gate;
+        }
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            var line = $"[{_category}] {formatter(state, exception)}";
+
+            if (exception is not null)
+            {
+                line = $"{line} | {exception.GetType().Name}";
+            }
+
+            lock (_gate)
+            {
+                _lines.Add(line);
+            }
         }
     }
 }
