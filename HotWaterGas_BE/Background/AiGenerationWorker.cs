@@ -31,20 +31,24 @@ namespace HotWaterGas_BE.Background;
 /// inference.
 /// </para>
 /// <para>
-/// <b>The upstream token is the worker's own drain token.</b> It is
-/// never the host's <c>stoppingToken</c>, and it is never a
-/// user-cancellation token. A user-requested cancellation therefore does
-/// not abort the upstream HTTP request: the worker awaits the request to
-/// its genuine completion or failure, then discards the result. Aborting
-/// the .NET request would not stop Python or Ollama anyway — the
-/// inference would continue server-side, orphaned — so pretending
-/// otherwise would be a false claim about the runtime.
+/// <b>The upstream token is the worker's own drain token, linked to the
+/// user-cancellation signal.</b> It is never the host's
+/// <c>stoppingToken</c>. A user-requested cancellation is propagated to
+/// the upstream through a <b>separate</b> signal, which the worker
+/// observes by polling the durable <c>CancelRequested</c> flag while the
+/// upstream request is in flight. When the flag is set, the upstream
+/// request is aborted: the .NET client abandons the request, the Python
+/// service observes the disconnect and aborts its own generation, and the
+/// Ollama stream is closed. The Ollama <i>process</i> is never killed and
+/// never restarted — only the one request is dropped.
 /// </para>
 /// <para>
 /// <b>The slot is held across the whole upstream request</b>, including
 /// the request whose result is about to be discarded because a
 /// cancellation was requested. Releasing it earlier would let a second
 /// generation start while the orphaned inference was still running.
+/// The slot is released only after the upstream request has genuinely
+/// returned and the terminal write has landed.
 /// </para>
 /// <para>
 /// <b>The stage is truthful.</b> <c>Stage</c> is <c>FetchingData</c> for
@@ -97,8 +101,7 @@ public sealed class AiGenerationWorker : BackgroundService
     /// which would name the wrong step.
     /// </remarks>
     public const string UpstreamRequestProgressMessage =
-        "Running the AI generation request (Steam evidence retrieval and description generation). " +
-        "This can take a while on a local model.";
+        "Running the AI generation request (Steam evidence retrieval and description generation). Please wait.";
 
     /// <summary>
     /// The progress message written when a job is waiting for its retry.
@@ -140,6 +143,27 @@ public sealed class AiGenerationWorker : BackgroundService
     /// before the host's own deadline expires.
     /// </remarks>
     public const int DrainSafetyJitterSeconds = 1;
+
+    /// <summary>
+    /// How often the worker checks the durable <c>CancelRequested</c> flag
+    /// while an upstream request is in flight, in milliseconds.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The flag is the **durable** source of truth for a user-requested
+    /// cancellation, and it lives in the database. The worker therefore
+    /// has to look at it periodically while the upstream request is in
+    /// flight: there is no in-process notification path from the HTTP
+    /// cancel endpoint to the running worker, and inventing one would
+    /// mean a second, unsynchronised cancellation channel.
+    /// </para>
+    /// <para>
+    /// The interval is short enough that a cancellation takes effect
+    /// promptly, and long enough that the polling is negligible next to
+    /// a local model's own generation time.
+    /// </para>
+    /// </remarks>
+    public const int UserCancellationPollIntervalMilliseconds = 500;
 
     /// <summary>
     /// The worker's own critical-section lock.
@@ -664,6 +688,15 @@ public sealed class AiGenerationWorker : BackgroundService
     /// <remarks>
     /// <b>No scope is held across the upstream call.</b> The scope that
     /// read the job's parameters is disposed before the call begins.
+    /// <para>
+    /// <b>The upstream call observes the user's cancellation.</b> A
+    /// separate, linked token carries the user's cancellation into the
+    /// HTTP request, so the request is genuinely aborted rather than
+    /// merely ignored. The upstream request's outcome is then resolved
+    /// through the durable <c>CancelRequested</c> flag, exactly as it
+    /// always was — so a cancellation can never be mistaken for a
+    /// failure, and a failure can never be mistaken for a cancellation.
+    /// </para>
     /// </remarks>
     private async Task ProcessClaimedJobAsync(AiGenerationJobWorkItem claim, CancellationToken drainToken)
     {
@@ -714,12 +747,51 @@ public sealed class AiGenerationWorker : BackgroundService
         AiDescriptionTranslationResponse? response = null;
         AiUpstreamFailure? failure = null;
         var drainAborted = false;
+        var userCancelled = false;
+
+        // ── The user's cancellation ───────────────────────────────────
+        //
+        // The durable `CancelRequested` flag is the ONLY channel through
+        // which the HTTP cancel endpoint can reach a worker that is
+        // already inside the upstream call: the endpoint and the worker
+        // are different processes' worth of state, and there is no
+        // in-process signalling path between them.
+        //
+        // So the worker watches the flag while the request is in flight,
+        // and translates a `true` into a cancellation of the HTTP
+        // request's own token. That aborts the request on the wire, which
+        // is what makes the cancellation END-TO-END: the Python service
+        // sees the disconnect, and it stops the Ollama generation.
+        using var userCancelCts = new CancellationTokenSource();
+        using var upstreamCts = CancellationTokenSource.CreateLinkedTokenSource(
+            drainToken,
+            userCancelCts.Token);
+
+        using var watcherStop = new CancellationTokenSource();
+        var watcher = WatchForUserCancellationAsync(
+            claim.JobId,
+            userCancelCts,
+            watcherStop.Token);
 
         try
         {
             response = await _generator
-                .GenerateDescriptionAsync(request, drainToken)
+                .GenerateDescriptionAsync(request, upstreamCts.Token)
                 .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (userCancelCts.IsCancellationRequested)
+        {
+            // The Admin cancelled the job while the upstream request was
+            // in flight. The request was aborted on the wire.
+            //
+            // This is NOT a failure and NOT a retryable upstream error:
+            // the job becomes terminal 'Cancelled' below, and no result
+            // is persisted.
+            userCancelled = true;
+
+            _logger.LogInformation(
+                "[AiWorker] The upstream request for job {JobId} was aborted because the job was cancelled.",
+                claim.JobId);
         }
         catch (OperationCanceledException) when (drainToken.IsCancellationRequested)
         {
@@ -759,11 +831,43 @@ public sealed class AiGenerationWorker : BackgroundService
 
             failure = _generator.ClassifyFailure(502, envelopeCode: null);
         }
+        finally
+        {
+            // The watcher is stopped before the outcome is persisted, so
+            // no database scope is created while it is still polling.
+            watcherStop.Cancel();
+
+            try
+            {
+                await watcher.ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "[AiWorker] The cancellation watcher for job {JobId} did not stop cleanly.", claim.JobId);
+            }
+        }
 
         // ── f. Persist the outcome — a SHORT scope ────────────────────
         if (drainAborted)
         {
             // Nothing is persisted. The row stays exactly as it was.
+            return;
+        }
+
+        if (userCancelled)
+        {
+            // The job becomes terminal 'Cancelled'. The write is
+            // conditional on the job still being 'Processing', and the
+            // durable flag is re-read first, so a cancellation that
+            // raced a successful response still resolves as a
+            // cancellation rather than as a completion.
+            await AcknowledgeCancellationAsync(
+                claim.JobId,
+                claim.OwnerId,
+                claim.Stage,
+                claim.AttemptCount,
+                claim.ProgressMessage).ConfigureAwait(false);
+
             return;
         }
 
@@ -774,6 +878,83 @@ public sealed class AiGenerationWorker : BackgroundService
         }
 
         await PersistSuccessAsync(claim, response!).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Watches the durable <c>CancelRequested</c> flag of a running job and
+    /// cancels the upstream request when it is set.
+    /// </summary>
+    /// <param name="jobId">The watched job's identifier.</param>
+    /// <param name="userCancelCts">
+    /// The CTS that is cancelled when the flag is observed. Its token is
+    /// linked into the upstream request's token.
+    /// </param>
+    /// <param name="stopToken">
+    /// A token that ends the watch when the upstream call has returned.
+    /// </param>
+    /// <remarks>
+    /// <para>
+    /// <b>This is a poll, not a subscription.</b> The cancel endpoint
+    /// writes a durable flag; there is no push channel between the HTTP
+    /// request and the worker, and adding one would mean a second,
+    /// unsynchronised source of truth. The poll interval is short enough
+    /// for the cancellation to take effect promptly.
+    /// </para>
+    /// <para>
+    /// <b>A failed read is not a cancellation.</b> A transient database
+    /// error must never be mistaken for "the Admin cancelled the job":
+    /// the watch simply tries again.
+    /// </para>
+    /// </remarks>
+    private async Task WatchForUserCancellationAsync(
+        Guid jobId,
+        CancellationTokenSource userCancelCts,
+        CancellationToken stopToken)
+    {
+        while (!stopToken.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(
+                    UserCancellationPollIntervalMilliseconds,
+                    stopToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // The watch was stopped normally.
+                return;
+            }
+
+            if (userCancelCts.IsCancellationRequested)
+            {
+                // The upstream request has already been aborted.
+                return;
+            }
+
+            var current = await LoadForPersistenceAsync(jobId).ConfigureAwait(false);
+
+            if (current is null)
+            {
+                // The row is gone. There is nothing to cancel, and the
+                // persistence path will discard the result anyway.
+                return;
+            }
+
+            if (!current.CancelRequested)
+            {
+                continue;
+            }
+
+            _logger.LogInformation(
+                "[AiWorker] Job {JobId} was cancelled by the Admin. The upstream request is being aborted.",
+                jobId);
+
+            // The linked upstream token observes this immediately, so the
+            // HTTP request is aborted on the wire.
+            userCancelCts.Cancel();
+
+            return;
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -881,7 +1062,17 @@ public sealed class AiGenerationWorker : BackgroundService
     /// requires the expected <c>Processing</c> state; a zero-row outcome
     /// means the job was deleted, cancelled, or otherwise moved, and the
     /// result is discarded. The worker never re-inserts a job and never
-    /// issues an unconditional update.
+    /// issues an unconditional write.
+    /// <para>
+    /// <b>The product name is stamped into the draft.</b> The upstream's
+    /// answer carries the translated description and the deterministic
+    /// Steam facts, but no product name — so without this the persisted
+    /// draft would not know which game it describes. Writing the name
+    /// into the draft makes the name and the description one indivisible
+    /// snapshot: they always describe the same game, and they survive a
+    /// refresh, a navigation, or a logout and a later login, because they
+    /// are persisted together.
+    /// </para>
     /// </remarks>
     private async Task PersistSuccessAsync(
         AiGenerationJobWorkItem claim,
@@ -891,6 +1082,12 @@ public sealed class AiGenerationWorker : BackgroundService
 
         try
         {
+            // The name is stamped **before** the serialisation, so it
+            // travels inside the draft's own payload. A draft persisted
+            // before this field existed simply carries no name, and it
+            // still restores — no name is invented for it.
+            response.ProductName = ResolveDraftProductName(claim, response);
+
             payload = JsonSerializer.Serialize(response, ResultJsonOptions);
         }
         catch (Exception ex)
@@ -971,6 +1168,119 @@ public sealed class AiGenerationWorker : BackgroundService
         // cancellation that raced the write is resolved here, so the job
         // never stays 'Processing' with a result that was refused.
         await ResolveRefusedWriteAsync(claim.JobId).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Resolve the product name to store inside the successful draft.
+    /// </summary>
+    /// <param name="claim">The claimed job.</param>
+    /// <param name="response">The upstream's translation response.</param>
+    /// <returns>
+    /// The draft's product name, or <c>null</c> when no name can be
+    /// established.
+    /// </returns>
+    /// <remarks>
+    /// <para>
+    /// The name must be the **Steam title of the asserted App ID** —
+    /// the exact title the administrator selected — because it is what
+    /// "Apply to Form" writes into the product's name field.
+    /// </para>
+    /// <para>
+    /// The job's own persisted <c>ProductName</c> is not always that
+    /// title. For a <c>Create</c> job it is: the client sent the
+    /// selected title and the backend stored it. For an <c>Edit</c> job
+    /// the backend deliberately stores the **product row's** name
+    /// instead, because the product row is the authoritative record for
+    /// an edit — and that name is the shop's own name, not a Steam
+    /// title. Writing it into the draft would put the shop's name on a
+    /// draft that describes a Steam game.
+    /// </para>
+    /// <para>
+    /// The authoritative Steam title is recovered from the upstream's own
+    /// **evidence**: the retrieval records the title Steam reported for
+    /// the App ID under the field path <c>name</c>, and the upstream's
+    /// identity check has already proved that this title is the game the
+    /// generation was requested for. It is therefore the very title the
+    /// administrator selected.
+    /// </para>
+    /// <para>
+    /// When no name can be established, <c>null</c> is returned and the
+    /// draft simply carries no name. That is the legacy shape, and it
+    /// restores safely — a name is never invented.
+    /// </para>
+    /// </remarks>
+    private static string? ResolveDraftProductName(
+        AiGenerationJobWorkItem claim,
+        AiDescriptionTranslationResponse response)
+    {
+        // The Steam title, as the upstream reported it for this App ID.
+        var steamTitle = ReadSteamTitleFromEvidence(response);
+
+        if (!string.IsNullOrWhiteSpace(steamTitle))
+        {
+            return steamTitle;
+        }
+
+        // The upstream carried no title evidence. The job's own persisted
+        // name is the next best answer, and it is correct for a `Create`
+        // job — where the client sent the selected title. For an `Edit`
+        // job it is the product row's name, which is not a Steam title,
+        // so it is deliberately **not** used there: writing the shop's
+        // own name into a Steam draft would rename the product on apply.
+        if (string.Equals(
+                claim.OperationType,
+                AiGenerationJobOperationTypes.Create,
+                StringComparison.Ordinal))
+        {
+            var name = claim.ProductName?.Trim();
+
+            return string.IsNullOrWhiteSpace(name) ? null : name;
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Read Steam's own title for the retrieved App ID out of the
+    /// upstream's evidence.
+    /// </summary>
+    /// <param name="response">The upstream's translation response.</param>
+    /// <returns>The title, or <c>null</c> when the evidence carries none.</returns>
+    /// <remarks>
+    /// The evidence entry for the field path <c>name</c> holds the title
+    /// exactly as Steam reported it, bounded by the upstream's own value
+    /// limit. A **truncated** entry is not used: a cut-off title would
+    /// be a different string from the title the administrator selected,
+    /// and applying it would rename the product to something that does
+    /// not exist.
+    /// </remarks>
+    private static string? ReadSteamTitleFromEvidence(AiDescriptionTranslationResponse response)
+    {
+        var evidence = response?.Evidence;
+
+        if (evidence is null || evidence.Count == 0)
+        {
+            return null;
+        }
+
+        foreach (var entry in evidence)
+        {
+            if (!string.Equals(entry?.FieldPath, "name", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (entry!.Truncated)
+            {
+                return null;
+            }
+
+            var excerpt = entry.Excerpt?.Trim();
+
+            return string.IsNullOrWhiteSpace(excerpt) ? null : excerpt;
+        }
+
+        return null;
     }
 
     /// <summary>

@@ -37,6 +37,8 @@ public static class Program
         AiFailureClassificationTests.Register();
         JobDtoContractTests.Register();
         AiGenerationJobRoutingTests.Register();
+        AiGenerationJobEmptyBodyCompatibilityTests.Register();
+        AiGenerationJobRetryIdentityTests.Register();
         AiGenerationWorkerLifecycleTests.Register();
         AiGenerationWorkerDrainTests.Register();
         AiGenerationHubTests.Register();
@@ -44,6 +46,9 @@ public static class Program
         AiGenerationJobCleanupTests.Register();
         JobStateMachineTests.Register();
         AiGenerationWorkerCancellationTests.Register();
+        AiDraftProductNameTests.Register();
+        AiGenerationJobSchemaCheckTests.Register();
+        HealthCheckEndpointTests.Register();
 
         return await TestRunner.RunAsync();
     }

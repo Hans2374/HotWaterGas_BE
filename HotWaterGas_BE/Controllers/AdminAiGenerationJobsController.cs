@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.ModelBinding;
 using Microsoft.Extensions.Options;
 using Services.DTOs;
 using Services.Implementations;
@@ -40,9 +41,9 @@ namespace HotWaterGas_BE.Controllers;
 /// retry — the two operations that create a job — are gated by
 /// <see cref="AiGenerationJobOptions.EffectiveJobEnabled"/>, which is the
 /// conjunction of the shared master switch and the job switch. The reads,
-/// the draft persistence and the cancellation stay available even when
-/// job processing is disabled, so an Admin can always inspect and control
-/// what already exists.
+/// the draft persistence, the draft discard and the cancellation stay
+/// available even when job processing is disabled, so an Admin can always
+/// inspect and control what already exists.
 /// </para>
 /// <para>
 /// <b>Nothing sensitive is exposed.</b> No response carries an internal
@@ -307,6 +308,85 @@ public class AdminAiGenerationJobsController : ControllerBase
     }
 
     // ---------------------------------------------------------------------
+    // DELETE — permanently discard the persisted draft
+    // ---------------------------------------------------------------------
+
+    /// <summary>
+    /// Permanently discard the persisted draft of a job.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>What it does.</b> It clears the job's generated result and its
+    /// Admin-edited draft, so the translation is gone from the server and
+    /// does not come back when the page is refreshed or reopened.
+    /// </para>
+    /// <para>
+    /// <b>What it does not do.</b> It never deletes the job, never
+    /// changes its status and never touches its timestamps, its owner or
+    /// its <c>ReplacementJobId</c> link. The historical job record stays
+    /// readable and stays linked to its successor. Only the <i>content</i>
+    /// is discarded.
+    /// </para>
+    /// <para>
+    /// <b>Its responses.</b> <c>200 OK</c> with the job's updated shape
+    /// on success; <c>404 Not Found</c> when the job does not exist or
+    /// does not belong to this Admin — the two are deliberately
+    /// indistinguishable, so a 404 never confirms the job's existence to
+    /// a non-owner; and <c>409 Conflict</c> when the job exists but is
+    /// not eligible for a draft discard.
+    /// </para>
+    /// <para>
+    /// <b>Its idempotency.</b> Discarding an already-discarded job
+    /// succeeds and changes nothing.
+    /// </para>
+    /// </remarks>
+    [HttpDelete("{id:guid}/draft")]
+    [ProducesResponseType(typeof(AiGenerationJobResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    [ProducesResponseType(StatusCodes.Status409Conflict)]
+    public async Task<IActionResult> DiscardDraft(
+        [FromRoute] Guid id,
+        CancellationToken cancellationToken = default)
+    {
+        var ownerId = ResolveOwnerId();
+        if (ownerId is null)
+        {
+            return Unauthorized(new { message = "Unable to identify admin user." });
+        }
+
+        var updated = await _jobService.DiscardDraftAsync(
+            ownerId.Value,
+            id,
+            cancellationToken);
+
+        if (updated is null)
+        {
+            // The service returns null when the job does not exist, is
+            // not owned by this Admin, or is not eligible for a draft
+            // discard. The first two are 404; the third is 409. The
+            // service does not distinguish them, so the controller
+            // re-reads the job to tell the two apart — and it re-reads it
+            // with the same owner-scoped predicate, so a job belonging to
+            // another Admin is still reported as 404.
+            var existing = await _jobService.GetJobAsync(ownerId.Value, id, cancellationToken);
+
+            if (existing is null)
+            {
+                return NotFound(new { message = $"AI generation job with ID '{id}' not found." });
+            }
+
+            return Conflict(new
+            {
+                message = $"AI generation job with ID '{id}' is not eligible for draft discard because it is {existing.Status}.",
+            });
+        }
+
+        return Ok(ToResponse(updated));
+    }
+
+    // ---------------------------------------------------------------------
     // POST — request cancellation
     // ---------------------------------------------------------------------
 
@@ -392,6 +472,14 @@ public class AdminAiGenerationJobsController : ControllerBase
     /// it replaces.
     /// </para>
     /// <para>
+    /// The body may carry the Steam identity the replacement job is
+    /// generated for. It is <b>optional</b>: a request with no body at all
+    /// is the legacy behaviour and preserves the replaced job's own
+    /// identity. A body that carries only one half of the identity is
+    /// rejected with HTTP 400 rather than being completed from the
+    /// replaced job.
+    /// </para>
+    /// <para>
     /// The response is <c>503 Service Unavailable</c> when the effective
     /// job switch is off, because a retry creates a job.
     /// </para>
@@ -403,6 +491,7 @@ public class AdminAiGenerationJobsController : ControllerBase
     /// </remarks>
     [HttpPost("{id:guid}/retry")]
     [ProducesResponseType(typeof(AiGenerationJobResponse), StatusCodes.Status201Created)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
@@ -410,6 +499,8 @@ public class AdminAiGenerationJobsController : ControllerBase
     [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
     public async Task<IActionResult> RetryJob(
         [FromRoute] Guid id,
+        [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)]
+        AdminAiRetryGenerationJobRequest? request = null,
         CancellationToken cancellationToken = default)
     {
         // A retry creates a job, so it is gated by the same effective
@@ -429,7 +520,7 @@ public class AdminAiGenerationJobsController : ControllerBase
             return Unauthorized(new { message = "Unable to identify admin user." });
         }
 
-        var job = await _jobService.RetryJobAsync(ownerId.Value, id, cancellationToken);
+        var job = await _jobService.RetryJobAsync(ownerId.Value, id, request, cancellationToken);
 
         _logger.LogInformation(
             "[AdminAiJobs.RetryJob] Created replacement. JobId={JobId} ReplacesJobId={ReplacesJobId}",

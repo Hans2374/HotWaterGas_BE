@@ -156,6 +156,22 @@ builder.Services.AddRepos();
 builder.Services.AddServs();
 builder.Services.AddAuthOptions(builder.Configuration);
 
+// The liveness and readiness health checks' configuration. The section is
+// "Health", and it carries the readiness check's bounded timeout — no
+// credential.
+builder.Services.AddHealthCheckOptions(builder.Configuration);
+
+// ── The AI generation job startup gate ────────────────────────────────────────
+//
+// The gate that verifies the AI generation job subsystem's schema
+// prerequisite before the host starts serving. It is a singleton: it
+// holds a scope factory, the options and a logger, and it opens and
+// disposes a scope per check.
+//
+// The gate is resolved — and run — after the app is built, below, so that
+// it observes exactly the container the application runs with.
+builder.Services.AddSingleton<AiGenerationJobStartupGate>();
+
 // The asynchronous AI generation job subsystem's configuration. The section
 // is "Ai:Job" (singular). The effective job switch is the conjunction of
 // the shared master switch and the job switch, and it is resolved in
@@ -322,6 +338,47 @@ if (builder.Environment.IsDevelopment())
 // ── Build app (freezes service collection) ─────────────────────────────────────
 var app = builder.Build();
 
+// ── Startup validation: the AI generation job schema prerequisite ──────────────
+//
+// The AI generation job subsystem is enabled or disabled by exactly one
+// switch: AiGenerationJobOptions.EffectiveJobEnabled, the conjunction of
+// the shared master switch and the job switch. The gate reads that one
+// property, so it can never disagree with the worker about whether the
+// subsystem is running.
+//
+// When the subsystem is ON, the gate runs ONE read-only catalog check to
+// confirm that the required "AiGenerationJobs" table resolves through the
+// application's effective PostgreSQL search_path. When it does not, the
+// host refuses to start. The alternative is a running backend whose AI
+// job subsystem fails on its first query, with the failure surfacing as a
+// worker error that is swallowed and retried forever.
+//
+// When the subsystem is OFF, the table is not a prerequisite: the check is
+// not performed and startup is not blocked.
+//
+// This check runs BEFORE app.Run(), and therefore before any hosted
+// service starts. The background worker never observes a missing table.
+//
+// The check is strictly read-only: it issues one SELECT against the
+// catalog. It creates, alters and drops nothing, writes no row, and never
+// runs a migration.
+{
+    var aiStartupGate = app.Services.GetRequiredService<AiGenerationJobStartupGate>();
+
+    var aiStartupResult = await aiStartupGate.RunAsync();
+
+    var aiBlockingException =
+        AiGenerationJobStartupGate.CreateBlockingException(aiStartupResult);
+
+    if (aiBlockingException is not null)
+    {
+        // The gate already logged the diagnostic. The exception stops the
+        // host, and the process exits non-zero, which is what a container
+        // orchestrator needs in order to restart or roll back.
+        throw aiBlockingException;
+    }
+}
+
 // ── Hosting Diagnostics ────────────────────────────────────────────────────────
 var isDev = builder.Environment.IsDevelopment();
 var listeningPort = isDev ? "7140 (VS HTTPS)" : (Environment.GetEnvironmentVariable("PORT") ?? "8080");
@@ -364,13 +421,26 @@ if (enableSwagger)
     });
 }
 
-// ── Health Check Endpoint (for Docker/Render) ──────────────────────────────────
-app.MapGet("/health", () => Results.Ok(new
-{
-    status = "healthy",
-    timestamp = DateTime.UtcNow,
-    version = "1.0.0"
-}));
+// ── Health Check Endpoints (for Docker/Render) ──────────────────────────────────
+//
+// Two endpoints, two different questions:
+//
+//   GET /health       → liveness.  Is the process alive and able to
+//                       respond to HTTP? It consults NO dependency, so it
+//                       stays 200 while the database is unavailable. A
+//                       failure here means "restart this container".
+//
+//   GET /health/ready → readiness. Can the instance reach the database it
+//                       needs to serve? The check is read-only and
+//                       bounded by a timeout, so this endpoint can never
+//                       hang. A failure here means "take this instance out
+//                       of rotation" — NOT "restart it".
+//
+// Keeping them separate is what prevents a database outage from being
+// mistaken for a dead process, which would make the orchestrator restart
+// every backend container and turn a dependency outage into a
+// self-inflicted one.
+app.MapHealthCheckEndpoints();
 
 app.MapControllers();
 

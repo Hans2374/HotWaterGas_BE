@@ -166,6 +166,22 @@ public static class AiGenerationJobErrorCodes
 
     /// <summary>The job consumed every attempt it was allowed.</summary>
     public const string MaxAttemptsExhausted = "max_attempts_exhausted";
+
+    /// <summary>
+    /// The generation was cancelled before it produced a result.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// This is <b>not</b> a failure. It is a cancellation, and it is
+    /// never retried: retrying would start a generation nobody wants.
+    /// </para>
+    /// <para>
+    /// It exists as its own code so a cancelled job is
+    /// distinguishable from a failed one. Sharing the failure's code
+    /// would make the two look identical in the job history.
+    /// </para>
+    /// </remarks>
+    public const string GenerationCancelled = "generation_cancelled";
 }
 
 /// <summary>
@@ -203,6 +219,55 @@ public class AdminAiCreateGenerationJobRequest
     /// <c>Create</c>.
     /// </summary>
     public Guid? ProductId { get; set; }
+}
+
+/// <summary>
+/// The request that creates a replacement AI generation job from an
+/// eligible terminal job.
+/// </summary>
+/// <remarks>
+/// <para>
+/// The body carries the Steam identity the replacement job is generated
+/// <b>for</b>. It is optional: a request with no body at all is the
+/// legacy behaviour and preserves the replaced job's own identity.
+/// </para>
+/// <para>
+/// <b>The two fields are one atomic identity.</b> The Steam App ID
+/// identifies the Steam app and the product name is the title context the
+/// upstream service compares that app's title against. A body that carries
+/// one without the other is incoherent and is rejected.
+/// </para>
+/// <para>
+/// <b>No validation attribute is placed on this DTO on purpose.</b> The
+/// model-binding pipeline cannot know whether an identity is being
+/// supplied, so it cannot distinguish <i>absent</i> (legal) from
+/// <i>present-but-invalid</i> (illegal). A <c>[StringLength]</c> here
+/// would reject an empty name before the service could apply the
+/// contract, and would make an absent identity indistinguishable from an
+/// invalid one. The service is therefore the single place where the
+/// distinction is made.
+/// </para>
+/// </remarks>
+public class AdminAiRetryGenerationJobRequest
+{
+    /// <summary>
+    /// The Steam App ID the replacement job is generated for.
+    /// </summary>
+    /// <remarks>
+    /// <c>null</c> means <b>absent</b> — no identity was supplied. It is
+    /// range-checked by the service when it is present.
+    /// </remarks>
+    public int? SteamAppId { get; set; }
+
+    /// <summary>
+    /// The product name the replacement job is generated for.
+    /// </summary>
+    /// <remarks>
+    /// <c>null</c> means <b>absent</b>. An empty or whitespace-only value
+    /// means <b>supplied but invalid</b>, and the two are never treated
+    /// alike.
+    /// </remarks>
+    public string? ProductName { get; set; }
 }
 
 /// <summary>

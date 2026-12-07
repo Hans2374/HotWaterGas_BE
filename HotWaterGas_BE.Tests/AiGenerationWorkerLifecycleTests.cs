@@ -784,15 +784,12 @@ public static class AiGenerationWorkerLifecycleTests
 
     private static void RegisterCancellation()
     {
-        TestRunner.Test(Suite, "A user cancellation does not cancel the upstream request", async () =>
+        TestRunner.Test(Suite, "A user cancellation aborts the upstream request", async () =>
         {
             using var harness = new Harness();
 
-            harness.JobService.Jobs.Add(NewJob());
-
-            // The cancellation is raised while the upstream request is in
-            // flight, so it is visible only on the re-read.
-            harness.JobService.CancelRequestedNow = true;
+            var job = NewJob();
+            harness.JobService.Jobs.Add(job);
 
             var gate = new TaskCompletionSource<bool>(
                 TaskCreationOptions.RunContinuationsAsynchronously);
@@ -812,16 +809,31 @@ public static class AiGenerationWorkerLifecycleTests
 
                 Assert.Equal(1, harness.Generator.CallCount, "the upstream call started");
 
-                // The generator observes its token and would abort if the
-                // token were cancelled. It is not: the user cancellation is
-                // a durable database flag, not a token.
-                await Task.Delay(200);
+                // The cancellation is raised while the upstream request is
+                // in flight. The worker observes the durable flag and
+                // aborts the request on the wire.
+                harness.JobService.RequestCancellation(job.JobId);
 
-                Assert.False(
+                waited = 0;
+                while (!harness.Generator.LastToken.IsCancellationRequested && waited < 5000)
+                {
+                    await Task.Delay(10);
+                    waited += 10;
+                }
+
+                Assert.True(
                     harness.Generator.LastToken.IsCancellationRequested,
-                    "the upstream request's token was not cancelled by the user's request");
-                Assert.Equal(0, harness.JobService.CancelledJobIds.Count,
-                    "the job has not been acknowledged as cancelled yet");
+                    "the upstream request's token was cancelled by the user's request");
+
+                waited = 0;
+                while (harness.JobService.CancelledJobIds.Count == 0 && waited < 5000)
+                {
+                    await Task.Delay(10);
+                    waited += 10;
+                }
+
+                Assert.Equal(1, harness.JobService.CancelledJobIds.Count,
+                    "the job has been acknowledged as cancelled");
             }
             finally
             {

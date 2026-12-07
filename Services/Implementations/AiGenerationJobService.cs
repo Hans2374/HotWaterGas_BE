@@ -248,9 +248,44 @@ public class AiGenerationJobService : IAiGenerationJobService
         return await GetJobAsync(ownerId, jobId, cancellationToken);
     }
 
-    // ---------------------------------------------------------------------
-    // Cancellation
-    // ---------------------------------------------------------------------
+    /// <inheritdoc />
+    public async Task<AiGenerationJobs?> DiscardDraftAsync(
+        Guid ownerId,
+        Guid jobId,
+        CancellationToken cancellationToken = default)
+    {
+        // The discard is a **content** operation, never a lifecycle one.
+        //
+        // The statement clears the generated result and the Admin's edited
+        // draft, and it leaves the row's identity, its owner, its status,
+        // its timestamps, its error code and its replacement link exactly
+        // as they were. The historical job therefore stays readable, and
+        // a job that was discarded is still a `Completed` job in the
+        // Admin's history — it is never deleted and never cancelled.
+        //
+        // The predicate carries the owner and re-asserts the eligibility
+        // rule at the storage layer, so a job belonging to another Admin
+        // is never touched, and a concurrent state change makes the
+        // statement affect zero rows and the row survives.
+        //
+        // The operation is idempotent: a repeated discard clears an
+        // already-empty pair of columns and still succeeds.
+        var affected = await ExecuteAsync(
+            AiGenerationJobSql.DiscardDraft,
+            new object[]
+            {
+                Uuid("p_id", jobId),
+                Uuid("p_owner", ownerId),
+            },
+            cancellationToken);
+
+        if (affected == 0)
+        {
+            return null;
+        }
+
+        return await GetJobAsync(ownerId, jobId, cancellationToken);
+    }
 
     /// <inheritdoc />
     public async Task<(AiGenerationJobs Job, bool AlreadyCancelled)> RequestCancellationAsync(
@@ -295,6 +330,22 @@ public class AiGenerationJobService : IAiGenerationJobService
             // through to Path B's semantics.
         }
 
+        // ── The idempotent path ───────────────────────────────────────────
+        //
+        // A job that is **already** `Cancelled` has nothing left to
+        // cancel. The operation is nevertheless reported as a success:
+        // the caller's intent — "this job must not generate" — is
+        // already satisfied, and reporting a conflict would make a
+        // repeated cancellation look like a failure.
+        //
+        // This is what makes the cancel endpoint safe to retry and safe
+        // to double-click: the second request observes the terminal
+        // state and answers with the same `200 OK` the first one did.
+        if (job.Status == AiGenerationJobStatuses.Cancelled)
+        {
+            return (job, true);
+        }
+
         if (job.Status == AiGenerationJobStatuses.Processing)
         {
             // Path B. The upstream request is not aborted and the worker
@@ -302,6 +353,12 @@ public class AiGenerationJobService : IAiGenerationJobService
             // the durable source of truth; the worker reads it when the
             // outstanding upstream call returns and only then transitions
             // the job to Cancelled.
+            //
+            // The statement is **idempotent** on its own: it sets the
+            // durable flag to `true`, so a repeated request against a
+            // still-processing job writes the same value and changes
+            // nothing. The response is still `202 Accepted`, because the
+            // upstream request is still in flight.
             await ExecuteAsync(
                 """
                 UPDATE "AiGenerationJobs"
@@ -335,8 +392,44 @@ public class AiGenerationJobService : IAiGenerationJobService
     public async Task<AiGenerationJobs> RetryJobAsync(
         Guid ownerId,
         Guid jobId,
+        AdminAiRetryGenerationJobRequest? request = null,
         CancellationToken cancellationToken = default)
     {
+        // ---------------------------------------------------------------------
+        // The Steam identity — one atomic pair
+        // ---------------------------------------------------------------------
+        //
+        // The App ID and the product name are ONE identity: the App ID
+        // identifies the Steam app and the name is the title context the
+        // upstream service compares that app's title against. A body that
+        // carries one without the other is incoherent, so it is refused.
+        //
+        // The App ID is the **anchor** of the pair. The reasoning is that
+        // the name alone carries no identity — there is no way to know
+        // which Steam app it refers to — while an App ID identifies
+        // exactly one app. A name without an App ID therefore cannot
+        // anchor an identity and is refused; it is never combined with the
+        // replaced job's App ID, because that would silently generate the
+        // replaced job's game under a different title.
+        //
+        // The distinction between **absent** and **supplied but invalid**
+        // is preserved throughout:
+        //
+        //   * `null` means ABSENT — no identity was supplied at all.
+        //   * `""` or whitespace means SUPPLIED BUT INVALID.
+        //
+        // Collapsing the second into the first would turn a malformed
+        // request into a silent legacy fallback, which is the defect this
+        // contract exists to prevent.
+        //
+        // The identity is resolved **before the job is loaded**, so a
+        // malformed request is refused without touching the database at
+        // all. It is therefore guaranteed to create no row, to leave the
+        // replaced job exactly as it was, to leave its
+        // `ReplacementJobId` untouched and to consume none of the Admin's
+        // one-active-job slot.
+        var identity = ResolveRetryIdentity(request);
+
         // The job is loaded with the owner predicate, so a job belonging
         // to another Admin is reported as not found, never as forbidden.
         var original = await GetJobAsync(ownerId, jobId, cancellationToken);
@@ -357,6 +450,12 @@ public class AiGenerationJobService : IAiGenerationJobService
                 $"AI generation job with ID '{jobId}' cannot be retried because it is {original.Status}.");
         }
 
+        // Rule A1 — no identity was supplied — falls back to the replaced
+        // job's own identity, which is the one case that needs the loaded
+        // job. Every other case already carries its resolved identity.
+        var steamAppId = identity.SteamAppId ?? original.SteamAppId;
+        var productName = identity.ProductName ?? original.ProductName;
+
         var now = DateTime.UtcNow;
 
         // A NEW row. The old job is never reset, revived or reactivated:
@@ -368,9 +467,9 @@ public class AiGenerationJobService : IAiGenerationJobService
             Id = Guid.NewGuid(),
             UserId = ownerId,
             OperationType = original.OperationType,
-            SteamAppId = original.SteamAppId,
+            SteamAppId = steamAppId,
             ProductId = original.ProductId,
-            ProductName = original.ProductName,
+            ProductName = productName,
             Status = AiGenerationJobStatuses.Queued,
             Stage = null,
             ProgressMessage = null,
@@ -401,6 +500,151 @@ public class AiGenerationJobService : IAiGenerationJobService
         await _dbContext.SaveChangesAsync(cancellationToken);
 
         return replacement;
+    }
+
+    /// <summary>
+    /// The Steam identity a retry request supplies.
+    /// </summary>
+    /// <remarks>
+    /// A <c>null</c> field means the identity is <b>absent</b> and the
+    /// replaced job's own value is used. Both fields are <c>null</c> only
+    /// for the legacy request, in which case both of the replaced job's
+    /// values are used.
+    /// </remarks>
+    private readonly record struct RetryIdentity(int? SteamAppId, string? ProductName);
+
+    /// <summary>
+    /// Resolves the retry request's Steam identity, or refuses it.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The App ID and the product name are <b>one atomic identity</b>:
+    /// </para>
+    /// <list type="bullet">
+    /// <item><description>
+    /// <b>Neither supplied</b> — the legacy request. Both values are
+    /// returned as <c>null</c>, and the caller uses the replaced job's own
+    /// identity.
+    /// </description></item>
+    /// <item><description>
+    /// <b>Both supplied and valid</b> — the supplied pair is returned, and
+    /// the name is trimmed.
+    /// </description></item>
+    /// <item><description>
+    /// <b>Only one supplied</b> — <b>refused</b> with HTTP 400. A partial
+    /// pair never silently reuses the replaced job's identity.
+    /// </description></item>
+    /// <item><description>
+    /// <b>A supplied value that is invalid</b> — an out-of-range App ID, a
+    /// blank name, or an over-long name — <b>refused</b> with HTTP 400.
+    /// </description></item>
+    /// </list>
+    /// <para>
+    /// The App ID is the <b>anchor</b> of the pair. The name alone carries
+    /// no identity — there is no way to know which Steam app it refers to
+    /// — while an App ID identifies exactly one app. A name without an
+    /// App ID therefore cannot anchor an identity and is refused; it is
+    /// never combined with the replaced job's App ID, because that would
+    /// silently generate the replaced job's game under a different title.
+    /// </para>
+    /// <para>
+    /// The distinction between <b>absent</b> (<c>null</c>) and
+    /// <b>supplied but invalid</b> (<c>""</c> or whitespace) is preserved
+    /// throughout. Collapsing the second into the first is exactly what
+    /// turns a malformed request into a silent legacy fallback, so the two
+    /// are never treated alike.
+    /// </para>
+    /// <para>
+    /// This runs <b>before the job is loaded</b> and before anything is
+    /// persisted, so a refused request creates no row and mutates no row.
+    /// </para>
+    /// </remarks>
+    /// <exception cref="ApiException">
+    /// The supplied identity is incomplete or invalid. Thrown with
+    /// HTTP 400.
+    /// </exception>
+    private static RetryIdentity ResolveRetryIdentity(AdminAiRetryGenerationJobRequest? request)
+    {
+        var suppliedAppId = request?.SteamAppId;
+        var suppliedName = request?.ProductName;
+
+        // "Supplied" is decided on the RAW values, before any trimming or
+        // range check, because a malformed value and an absent one must
+        // never be confused.
+        var appIdSupplied = suppliedAppId.HasValue;
+        var nameSupplied = suppliedName is not null;
+
+        if (!appIdSupplied && !nameSupplied)
+        {
+            // ── Rule A1: no identity at all ─────────────────────────
+            //
+            // This is the legacy request. The replaced job's own identity
+            // is preserved, which is what "retry" has always meant for a
+            // client that says nothing about a different game.
+            return new RetryIdentity(null, null);
+        }
+
+        if (!appIdSupplied)
+        {
+            // ── Rule A3: a name without an App ID ───────────────────
+            //
+            // An identity was supplied, and it cannot be anchored. The
+            // request is refused rather than being combined with the
+            // replaced job's App ID, which would silently regenerate the
+            // replaced job's game.
+            //
+            // A blank name is refused here too: it was supplied, and a
+            // supplied-but-blank name is invalid, not absent.
+            throw new ApiException(
+                400,
+                "A Steam App ID is required when a product name is supplied.");
+        }
+
+        // ── Rules A2, A4, A5: an App ID was supplied ────────────────
+
+        if (!nameSupplied)
+        {
+            // ── Rule A2: an App ID without a name ─────────────────────
+            //
+            // An identity was supplied and it is incomplete. The
+            // replaced job's name is never reused here: the Steam title
+            // and the product name are different things, and mixing them
+            // defeats the upstream identity check.
+            throw new ApiException(
+                400,
+                "A product name is required when a Steam App ID is supplied.");
+        }
+
+        var trimmedName = suppliedName!.Trim();
+
+        if (trimmedName.Length == 0)
+        {
+            // A supplied but blank name is an **invalid** name, not an
+            // absent one. Falling back to the replaced job's name here
+            // would assemble a new App ID with an old title — precisely
+            // the incoherent pair the atomic contract exists to prevent.
+            throw new ApiException(
+                400,
+                "The product name is required when a Steam App ID is supplied.");
+        }
+
+        if (trimmedName.Length > AiLimits.MaxProductNameLength)
+        {
+            throw new ApiException(400, "The product name is too long.");
+        }
+
+        // The same range rule the create path applies (see
+        // CreateJobAsync), so the two paths can never disagree about which
+        // App IDs are acceptable. An invalid App ID is rejected — it never
+        // falls back to the replaced job's App ID.
+        if (suppliedAppId!.Value < AiLimits.MinSteamAppId ||
+            suppliedAppId.Value > AiLimits.MaxSteamAppId)
+        {
+            throw new ApiException(400, "The Steam App ID is out of range.");
+        }
+
+        // ── Rule A4: a complete and valid pair ───────────────────────
+        return new RetryIdentity(suppliedAppId.Value, trimmedName);
     }
 
     // ---------------------------------------------------------------------

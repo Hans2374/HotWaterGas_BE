@@ -153,6 +153,17 @@ public sealed class InMemoryJobService : IAiGenerationJobService
     /// <summary>The stages written by the worker.</summary>
     public List<string?> WrittenStages { get; } = new();
 
+    /// <summary>
+    /// The result payloads written by the worker, in order.
+    /// </summary>
+    /// <remarks>
+    /// A payload is the **whole** persisted draft — the serialised
+    /// translation response, including the product name the worker
+    /// stamped into it. A test reads it to assert what the draft
+    /// actually carries.
+    /// </remarks>
+    public List<string?> WrittenResults { get; } = new();
+
     /// <summary>The progress messages written by the worker.</summary>
     public List<string?> WrittenProgressMessages { get; } = new();
 
@@ -236,6 +247,35 @@ public sealed class InMemoryJobService : IAiGenerationJobService
     /// that was requested while the request was in flight.
     /// </remarks>
     public bool CancelRequestedNow { get; set; }
+
+    /// <summary>
+    /// Requests the cancellation of a job, exactly as the HTTP cancel
+    /// endpoint does: the durable flag is raised and the job's status is
+    /// left alone.
+    /// </summary>
+    /// <param name="jobId">The job's identifier.</param>
+    /// <remarks>
+    /// The worker must observe this through the same durable read it
+    /// uses for the outcome's persistence decision, so a test that raises
+    /// the flag while the upstream request is in flight exercises the
+    /// real propagation path.
+    /// </remarks>
+    public void RequestCancellation(Guid jobId)
+    {
+        if (_states.TryGetValue(jobId, out var state))
+        {
+            state.CancelRequested = true;
+        }
+    }
+
+    /// <summary>
+    /// Whether the durable <c>CancelRequested</c> flag is set on a
+    /// particular job.
+    /// </summary>
+    /// <param name="jobId">The job's identifier.</param>
+    /// <returns>The flag's value.</returns>
+    public bool IsCancelRequested(Guid jobId) =>
+        _states.TryGetValue(jobId, out var state) && state.CancelRequested;
 
     /// <summary>
     /// The rows the worker can see, and their state.
@@ -350,7 +390,7 @@ public sealed class InMemoryJobService : IAiGenerationJobService
             Stage = job.Stage,
             ProgressMessage = job.ProgressMessage,
             AttemptCount = job.AttemptCount,
-            CancelRequested = CancelRequestedNow,
+            CancelRequested = CancelRequestedNow || (state is not null && state.CancelRequested),
             UpdatedAt = job.UpdatedAt,
             CompletedAt = job.CompletedAt,
             ErrorCode = job.ErrorCode,
@@ -377,6 +417,10 @@ public sealed class InMemoryJobService : IAiGenerationJobService
         Calls.Add(nameof(CompleteAsync));
         WrittenStages.Add(stage);
         CompletedJobIds.Add(jobId);
+
+        // The persisted payload is captured, so a test can read what the
+        // draft actually carries.
+        WrittenResults.Add(result);
 
         if (CompletionAffectsNoRows)
         {
@@ -479,12 +523,17 @@ public sealed class InMemoryJobService : IAiGenerationJobService
         Guid ownerId, Guid jobId, string editedDraft, CancellationToken cancellationToken = default) =>
         throw new NotSupportedException("The worker never saves a draft.");
 
+    public Task<AiGenerationJobs?> DiscardDraftAsync(
+        Guid ownerId, Guid jobId, CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException("The worker never discards a draft.");
+
     public Task<(AiGenerationJobs Job, bool AlreadyCancelled)> RequestCancellationAsync(
         Guid ownerId, Guid jobId, TimeSpan retention, CancellationToken cancellationToken = default) =>
         throw new NotSupportedException("The worker never requests a cancellation.");
 
     public Task<AiGenerationJobs> RetryJobAsync(
-        Guid ownerId, Guid jobId, CancellationToken cancellationToken = default) =>
+        Guid ownerId, Guid jobId, AdminAiRetryGenerationJobRequest? request = null,
+        CancellationToken cancellationToken = default) =>
         throw new NotSupportedException("The worker never retries a job.");
 
     public Task<AiGenerationJobs?> MarkProcessingAsync(

@@ -116,6 +116,7 @@ public static class AiGenerationWorkerCancellationTests
         RegisterQueuedCancellation();
         RegisterOrderingOfTheTerminalWrite();
         RegisterCancellationIsNotRetryable();
+        RegisterPropagationToTheUpstream();
     }
 
     // ---------------------------------------------------------------------
@@ -241,9 +242,14 @@ public static class AiGenerationWorkerCancellationTests
         {
             using var harness = new Harness();
 
-            harness.JobService.Jobs.Add(NewJob());
-            harness.JobService.CancelRequestedNow = true;
+            var job = NewJob();
+            harness.JobService.Jobs.Add(job);
 
+            // The upstream ignores the token: it is a model that keeps
+            // working until it has finished. The point of this test is
+            // the ORDER of the terminal write: the transition to
+            // Cancelled happens only after the upstream operation has
+            // returned.
             var gate = new TaskCompletionSource<bool>(
                 TaskCreationOptions.RunContinuationsAsynchronously);
             harness.Generator.Gate = gate;
@@ -277,7 +283,25 @@ public static class AiGenerationWorkerCancellationTests
                     harness.JobService.StatusOf(harness.JobService.Jobs[0].JobId),
                     "the job is still Processing while the upstream call is in flight");
 
-                // Release the upstream call.
+                // The Admin requests the cancellation. The worker's
+                // watcher observes the durable flag, but the upstream
+                // itself ignores the token and keeps working.
+                harness.JobService.RequestCancellation(job.JobId);
+
+                waited = 0;
+                while (harness.JobService.CancelledJobIds.Count == 0 && waited < 2000)
+                {
+                    await Task.Delay(10);
+                    waited += 10;
+                }
+
+                Assert.Equal(
+                    0,
+                    harness.JobService.CancelledJobIds.Count,
+                    "the job is still not terminal while the upstream call is in flight");
+
+                // The upstream finishes. Only now does the job become
+                // terminal.
                 gate.TrySetResult(true);
 
                 waited = 0;
@@ -296,6 +320,11 @@ public static class AiGenerationWorkerCancellationTests
                     AiGenerationJobStatuses.Cancelled,
                     harness.JobService.StatusOf(harness.JobService.Jobs[0].JobId),
                     "the job is Cancelled");
+
+                Assert.Equal(
+                    0,
+                    harness.JobService.CompletedJobIds.Count,
+                    "the cancelled job's late result was discarded");
             }
             finally
             {
@@ -451,12 +480,12 @@ public static class AiGenerationWorkerCancellationTests
                 "the abort clause precedes the upstream-failure clause, so an aborted call is never classified as a failure");
         });
 
-        TestRunner.Test(Suite, "A user cancellation never cancels the upstream token", async () =>
+        TestRunner.Test(Suite, "A user cancellation aborts the upstream request", async () =>
         {
             using var harness = new Harness();
 
-            harness.JobService.Jobs.Add(NewJob());
-            harness.JobService.CancelRequestedNow = true;
+            var job = NewJob();
+            harness.JobService.Jobs.Add(job);
 
             var gate = new TaskCompletionSource<bool>(
                 TaskCreationOptions.RunContinuationsAsynchronously);
@@ -476,17 +505,376 @@ public static class AiGenerationWorkerCancellationTests
 
                 Assert.Equal(1, harness.Generator.CallCount, "the upstream call started");
 
+                // The Admin requests the cancellation while the upstream
+                // request is in flight. The durable flag is the worker's
+                // only channel to the running generation.
+                harness.JobService.RequestCancellation(job.JobId);
+
+                waited = 0;
+                var aborted = false;
+                while (!aborted && waited < 5000)
+                {
+                    await Task.Delay(10);
+                    waited += 10;
+
+                    aborted = harness.Generator.LastToken.IsCancellationRequested;
+                }
+
+                Assert.True(
+                    aborted,
+                    "the user's cancellation aborted the upstream request");
+
+                // The job becomes terminal Cancelled — never Failed, and
+                // never Completed.
+                waited = 0;
+                while (harness.JobService.CancelledJobIds.Count == 0 && waited < 5000)
+                {
+                    await Task.Delay(10);
+                    waited += 10;
+                }
+
+                Assert.Equal(
+                    1,
+                    harness.JobService.CancelledJobIds.Count,
+                    "the job became terminal Cancelled");
+
+                Assert.Equal(
+                    0,
+                    harness.JobService.FailedJobIds.Count,
+                    "a user cancellation is not a failure");
+
+                Assert.Equal(
+                    0,
+                    harness.JobService.RetriedJobIds.Count,
+                    "a user cancellation is not a retryable transient failure");
+
+                Assert.Equal(
+                    0,
+                    harness.JobService.CompletedJobIds.Count,
+                    "a cancelled job is never completed");
+            }
+            finally
+            {
+                gate.TrySetResult(true);
+                await harness.Worker.StopAsync(CancellationToken.None);
+            }
+        });
+
+        TestRunner.Test(Suite, "The worker's upstream token is cancelled by the user cancellation, not by the drain", async () =>
+        {
+            using var harness = new Harness();
+
+            var job = NewJob();
+            harness.JobService.Jobs.Add(job);
+
+            var gate = new TaskCompletionSource<bool>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            harness.Generator.Gate = gate;
+            harness.Generator.ObserveCancellation = true;
+
+            await harness.Worker.StartAsync(CancellationToken.None);
+
+            try
+            {
+                var waited = 0;
+                while (harness.Generator.CallCount == 0 && waited < 5000)
+                {
+                    await Task.Delay(10);
+                    waited += 10;
+                }
+
+                harness.JobService.RequestCancellation(job.JobId);
+
+                waited = 0;
+                while (!harness.Generator.LastToken.IsCancellationRequested && waited < 5000)
+                {
+                    await Task.Delay(10);
+                    waited += 10;
+                }
+
+                Assert.True(
+                    harness.Generator.LastToken.IsCancellationRequested,
+                    "the upstream request observed the cancellation");
+
+                // The worker itself is NOT shutting down.
+                Assert.False(
+                    harness.Lifetime.ApplicationStopping.IsCancellationRequested,
+                    "the user cancellation did not stop the host");
+            }
+            finally
+            {
+                gate.TrySetResult(true);
+                await harness.Worker.StopAsync(CancellationToken.None);
+            }
+        });
+    }
+
+    // ---------------------------------------------------------------------
+    // The propagation path itself: the durable flag is the worker's only
+    // channel to a running generation, and it must reach the upstream
+    // request's token.
+    // ---------------------------------------------------------------------
+
+    private static void RegisterPropagationToTheUpstream()
+    {
+        TestRunner.Test(Suite, "The worker links the user's cancellation into the upstream request's token", () =>
+        {
+            var source = ReadWorkerSource();
+
+            // The upstream call receives a token that is linked to both
+            // the drain token and the user's cancellation. The user's
+            // cancellation is therefore observed by the HTTP request.
+            Assert.Contains(
+                source,
+                "CancellationTokenSource.CreateLinkedTokenSource(",
+                "the upstream token is a linked token");
+
+            Assert.Contains(
+                source,
+                "userCancelCts.Token",
+                "the user's cancellation is part of the upstream token");
+
+            Assert.Contains(
+                source,
+                "GenerateDescriptionAsync(request, upstreamCts.Token)",
+                "the upstream call receives the linked token");
+        });
+
+        TestRunner.Test(Suite, "The worker watches the durable cancellation flag while the upstream is in flight", () =>
+        {
+            var source = ReadWorkerSource();
+
+            Assert.Contains(
+                source,
+                "WatchForUserCancellationAsync",
+                "the worker watches the durable cancellation flag");
+
+            Assert.Contains(
+                source,
+                "current.CancelRequested",
+                "the watch reads the durable flag");
+
+            Assert.Contains(
+                source,
+                "userCancelCts.Cancel()",
+                "the watch cancels the upstream token");
+        });
+
+        TestRunner.Test(Suite, "The upstream token is not the drain token, and the drain token is not the user's cancellation", () =>
+        {
+            var source = ReadWorkerSource();
+
+            // The user's cancellation clause precedes the drain clause,
+            // so a cancellation that arrives during a shutdown is
+            // classified as a cancellation and the job becomes terminal
+            // Cancelled rather than being left for the reconciliation.
+            var userCancelIndex = source.IndexOf(
+                "catch (OperationCanceledException) when (userCancelCts.IsCancellationRequested)",
+                StringComparison.Ordinal);
+            var drainIndex = source.IndexOf(
+                "catch (OperationCanceledException) when (drainToken.IsCancellationRequested)",
+                StringComparison.Ordinal);
+
+            Assert.True(userCancelIndex > 0, "the user-cancellation clause exists");
+            Assert.True(drainIndex > 0, "the drain clause exists");
+            Assert.True(
+                userCancelIndex < drainIndex,
+                "the user-cancellation clause precedes the drain clause");
+        });
+
+        TestRunner.Test(Suite, "The active-job slot is held until the cancellation's terminal write", async () =>
+        {
+            using var harness = new Harness();
+
+            var job = NewJob();
+            harness.JobService.Jobs.Add(job);
+
+            var gate = new TaskCompletionSource<bool>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            harness.Generator.Gate = gate;
+            harness.Generator.ObserveCancellation = true;
+
+            await harness.Worker.StartAsync(CancellationToken.None);
+
+            try
+            {
+                var waited = 0;
+                while (harness.Generator.CallCount == 0 && waited < 5000)
+                {
+                    await Task.Delay(10);
+                    waited += 10;
+                }
+
+                harness.JobService.RequestCancellation(job.JobId);
+
+                // The cancellation is requested. The worker must not
+                // release the slot before the terminal write, and the
+                // terminal write must not be a completion.
+                waited = 0;
+                while (harness.JobService.CancelledJobIds.Count == 0 && waited < 5000)
+                {
+                    await Task.Delay(10);
+                    waited += 10;
+                }
+
+                Assert.Equal(1, harness.JobService.CancelledJobIds.Count,
+                    "the job reached its terminal state");
+
+                var completeIndex = harness.JobService.CallOrder
+                    .IndexOf(nameof(IAiGenerationJobService.CompleteAsync));
+                var cancelIndex = harness.JobService.CallOrder
+                    .IndexOf(nameof(IAiGenerationJobService.AcknowledgeCancellationAsync));
+
+                Assert.True(cancelIndex >= 0, "the cancellation was acknowledged");
+                Assert.True(
+                    completeIndex < 0 || completeIndex < cancelIndex,
+                    "the terminal cancellation write is the last write of the cycle");
+            }
+            finally
+            {
+                gate.TrySetResult(true);
+                await harness.Worker.StopAsync(CancellationToken.None);
+            }
+        });
+
+        TestRunner.Test(Suite, "A cancelled job is never completed, even when the upstream returns a result", async () =>
+        {
+            using var harness = new Harness();
+
+            var job = NewJob();
+            harness.JobService.Jobs.Add(job);
+
+            // The upstream ignores the cancellation and returns a result
+            // anyway — the shape of a late response from an older job.
+            var gate = new TaskCompletionSource<bool>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            harness.Generator.Gate = gate;
+
+            await harness.Worker.StartAsync(CancellationToken.None);
+
+            try
+            {
+                var waited = 0;
+                while (harness.Generator.CallCount == 0 && waited < 5000)
+                {
+                    await Task.Delay(10);
+                    waited += 10;
+                }
+
+                harness.JobService.RequestCancellation(job.JobId);
+
+                // Let the upstream return its result after the
+                // cancellation was requested.
+                await Task.Delay(700);
+                gate.TrySetResult(true);
+
+                waited = 0;
+                while (harness.JobService.CancelledJobIds.Count == 0 && waited < 5000)
+                {
+                    await Task.Delay(10);
+                    waited += 10;
+                }
+
+                Assert.Equal(
+                    0,
+                    harness.JobService.CompletedJobIds.Count,
+                    "the late result of a cancelled job was not persisted as a completion");
+
+                Assert.Equal(
+                    1,
+                    harness.JobService.CancelledJobIds.Count,
+                    "the cancelled job reached its terminal state");
+
+                Assert.Equal(
+                    AiGenerationJobStatuses.Cancelled,
+                    harness.JobService.StatusOf(job.JobId),
+                    "the job is Cancelled, not Completed");
+            }
+            finally
+            {
+                gate.TrySetResult(true);
+                await harness.Worker.StopAsync(CancellationToken.None);
+            }
+        });
+
+        TestRunner.Test(Suite, "A cancelled job is never failed and never retried", async () =>
+        {
+            using var harness = new Harness();
+
+            var job = NewJob();
+            harness.JobService.Jobs.Add(job);
+
+            var gate = new TaskCompletionSource<bool>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            harness.Generator.Gate = gate;
+            harness.Generator.ObserveCancellation = true;
+
+            await harness.Worker.StartAsync(CancellationToken.None);
+
+            try
+            {
+                var waited = 0;
+                while (harness.Generator.CallCount == 0 && waited < 5000)
+                {
+                    await Task.Delay(10);
+                    waited += 10;
+                }
+
+                harness.JobService.RequestCancellation(job.JobId);
+
+                waited = 0;
+                while (harness.JobService.CancelledJobIds.Count == 0 && waited < 5000)
+                {
+                    await Task.Delay(10);
+                    waited += 10;
+                }
+
+                Assert.Equal(0, harness.JobService.FailedJobIds.Count,
+                    "a cancellation is not a failure");
+                Assert.Equal(0, harness.JobService.RetriedJobIds.Count,
+                    "a cancellation is not a retryable transient failure");
+            }
+            finally
+            {
+                gate.TrySetResult(true);
+                await harness.Worker.StopAsync(CancellationToken.None);
+            }
+        });
+
+        TestRunner.Test(Suite, "A shutdown does not cancel the upstream request", async () =>
+        {
+            using var harness = new Harness();
+
+            var job = NewJob();
+            harness.JobService.Jobs.Add(job);
+
+            var gate = new TaskCompletionSource<bool>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            harness.Generator.Gate = gate;
+            harness.Generator.ObserveCancellation = true;
+
+            await harness.Worker.StartAsync(CancellationToken.None);
+
+            try
+            {
+                var waited = 0;
+                while (harness.Generator.CallCount == 0 && waited < 5000)
+                {
+                    await Task.Delay(10);
+                    waited += 10;
+                }
+
+                // The host is asked to stop. The drain budget may abort
+                // the request later, but the shutdown signal itself does
+                // not cancel it — and, crucially, the user's
+                // cancellation CTS is NOT cancelled by a shutdown.
+                harness.Lifetime.StopApplication();
+
                 await Task.Delay(250);
 
                 Assert.False(
                     harness.Generator.LastToken.IsCancellationRequested,
-                    "the upstream request's token was NOT cancelled by the user's cancellation request");
-
-                // The upstream is still in flight: the worker awaits it.
-                Assert.Equal(
-                    0,
-                    harness.JobService.CancelledJobIds.Count,
-                    "the cancellation is not persisted while the upstream call is in flight");
+                    "the shutdown alone did not cancel the upstream request");
             }
             finally
             {

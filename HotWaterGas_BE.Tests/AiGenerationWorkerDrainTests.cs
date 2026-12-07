@@ -838,8 +838,8 @@ public static class AiGenerationWorkerDrainTests
         {
             var source = ReadWorkerSource();
 
-            Assert.Contains(source, "GenerateDescriptionAsync(request, drainToken)",
-                "the upstream call receives the drain token");
+            Assert.Contains(source, "GenerateDescriptionAsync(request, upstreamCts.Token)",
+                "the upstream call receives the linked upstream token");
             Assert.DoesNotContain(source, "GenerateDescriptionAsync(request, stoppingToken)",
                 "the upstream call never receives the stopping token");
         });

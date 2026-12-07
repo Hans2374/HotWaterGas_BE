@@ -34,6 +34,50 @@ public static class DependencyInjection
         services.AddScoped<ICurrentUserService, CurrentUserService>();
         services.AddScoped<IAiGenerationJobService, AiGenerationJobService>();
 
+        // The read-only startup probe for the AI generation job table's
+        // schema prerequisite, and the validator that turns the probe's
+        // answer into a startup decision. Both are scoped, because the
+        // probe depends on the scoped DbContext, and they are resolved
+        // inside a scope the startup gate opens for itself.
+        services.AddScoped<IAiGenerationJobSchemaProbe, AiGenerationJobSchemaProbe>();
+        services.AddScoped<IAiGenerationJobSchemaValidator, AiGenerationJobSchemaValidator>();
+
+        // The liveness and readiness health checks. The readiness probe is
+        // scoped, because it depends on the scoped DbContext; the
+        // readiness service is scoped alongside it.
+        services.AddScoped<IDatabaseConnectivityProbe, DatabaseConnectivityProbe>();
+        services.AddScoped<IDatabaseReadinessService, DatabaseReadinessService>();
+        return services;
+    }
+
+    /// <summary>
+    /// Register the configuration for the liveness and readiness health
+    /// checks.
+    /// </summary>
+    /// <param name="services">The service collection.</param>
+    /// <param name="configuration">The application configuration.</param>
+    /// <returns>The service collection, for chaining.</returns>
+    /// <remarks>
+    /// The section is <c>Health</c>. It carries the readiness check's
+    /// bounded timeout and no credential.
+    /// </remarks>
+    public static IServiceCollection AddHealthCheckOptions(
+        this IServiceCollection services,
+        IConfiguration configuration)
+    {
+        if (services is null)
+        {
+            throw new ArgumentNullException(nameof(services));
+        }
+
+        if (configuration is null)
+        {
+            throw new ArgumentNullException(nameof(configuration));
+        }
+
+        services.Configure<HealthCheckOptions>(
+            configuration.GetSection(HealthCheckOptions.SectionName));
+
         return services;
     }
 

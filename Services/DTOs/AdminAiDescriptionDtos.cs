@@ -249,6 +249,35 @@ public static class AiErrorMessages
     public const string UpstreamInvalid =
         "AI description translation service returned an invalid response.";
 
+    /// <summary>
+    /// The provider answered, but its answer could not be turned into a
+    /// description.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// This is the Admin-facing message for the Python
+    /// <c>invalid_provider_output</c> condition: the local model
+    /// responded, but the response was malformed, incomplete or
+    /// otherwise unusable.
+    /// </para>
+    /// <para>
+    /// It deliberately does <b>not</b> say the service is unavailable.
+    /// The service was available and answered — the <i>content</i> of
+    /// one answer was unusable — and telling the Admin that the service
+    /// is "currently unavailable" describes a temporary outage that was
+    /// never observed. It also does not blame Steam, which was not
+    /// involved.
+    /// </para>
+    /// <para>
+    /// The message names no provider internal, no model output, no stack
+    /// trace and no diagnostic detail. The stable machine-readable code
+    /// (<c>upstream_invalid_response</c>) carries the classification;
+    /// this sentence carries only what the Admin can act on.
+    /// </para>
+    /// </remarks>
+    public const string UpstreamInvalidOutput =
+        "The AI returned an invalid or incomplete response. Please try again.";
+
     /// <summary>The supplied Steam App ID does not match the product.</summary>
     public const string UpstreamIdentityMismatch =
         "The supplied Steam App ID does not match the product. Please check it and try again.";
@@ -273,6 +302,19 @@ public static class AiErrorMessages
     /// <summary>The request exceeded the upstream size limit.</summary>
     public const string UpstreamRequestTooLarge =
         "The request is too large to process. Please shorten the supplied text.";
+
+    /// <summary>
+    /// The generation was cancelled before it produced a result.
+    /// </summary>
+    /// <remarks>
+    /// The message deliberately does <b>not</b> blame the upstream and
+    /// does <b>not</b> tell the administrator to try again: the
+    /// generation was abandoned on purpose, and retrying is a decision
+    /// the administrator makes, not something the message should push
+    /// them into.
+    /// </remarks>
+    public const string GenerationCancelled =
+        "The generation was cancelled before it produced a description.";
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -323,6 +365,33 @@ public class AiDescriptionTranslationResponse
 {
     /// <summary>Contract version tag. Currently <c>"3"</c>.</summary>
     public string SchemaVersion { get; set; } = string.Empty;
+
+    /// <summary>
+    /// The product name of record for this draft.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The name is the **source identity** of the draft: the name the
+    /// generation was made for. For a <c>Create</c> job it is the exact
+    /// title of the Steam game the administrator explicitly selected.
+    /// </para>
+    /// <para>
+    /// It is written by the worker when the generation succeeds, so it
+    /// travels with the translated description inside the draft's own
+    /// payload. That is what makes the name and the description one
+    /// indivisible snapshot: they cannot describe two different games,
+    /// and the name survives a refresh, a navigation, or a logout and a
+    /// later login, because it is persisted with the draft rather than
+    /// held in the browser's memory.
+    /// </para>
+    /// <para>
+    /// The property is <b>optional</b>. A draft persisted before this
+    /// field existed carries no name, and it deserialises to
+    /// <c>null</c> — such a draft still restores, and no name is
+    /// invented for it.
+    /// </para>
+    /// </remarks>
+    public string? ProductName { get; set; }
 
     /// <summary>The translated Vietnamese description text and its metadata.</summary>
     public AiTranslatedDescriptionDto Description { get; set; } = new();

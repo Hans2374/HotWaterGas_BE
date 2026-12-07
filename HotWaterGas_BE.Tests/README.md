@@ -4,7 +4,37 @@ Offline automated tests for the backend: the AI description translation
 integration, the admin Steam Store Search, and the asynchronous AI
 generation job lifecycle (job persistence and state machine, worker
 lifecycle, drain and cancellation, the SignalR hub and notifications, job
-routing and configuration, and the S7 retention cleanup).
+routing and configuration, the manual retry's identity contract, and the
+S7 retention cleanup), together with the startup schema check and the
+liveness/readiness health-check endpoints.
+
+The project registers **26 suites**; see
+[What is covered](#what-is-covered) for the per-suite map.
+
+### Verified result
+
+The suite was executed and verified on **2026-12-07** (Phase 2C-3). The
+runner reported:
+
+```
+Tests: 605   Passed: 605   Failed: 0   Skipped: 0   Duration: 65766 ms
+```
+
+| Metric | Value |
+| --- | --- |
+| Registered suites | 26 |
+| Tests executed | 605 |
+| Passed | 605 |
+| Failed | 0 |
+| Skipped | 0 |
+| Runner exit code | `0` |
+| Duration | ≈ 65.8 s (65 766 ms) |
+
+This is the outcome of **that** run on **that** day against **that** working
+tree. It is a record of a measured result, **not** a guarantee that a later
+run — with different code, a different SDK, or a different machine — will
+produce the same numbers. Re-run the suite and check its own summary rather
+than relying on the figures above.
 
 ## Running the tests
 
@@ -31,6 +61,36 @@ cd C:\Users\Admin\Desktop\HotWaterGas\HotWaterGas_BE
 dotnet run --project ".\HotWaterGas_BE.Tests\HotWaterGas_BE.Tests.csproj"
 if ($LASTEXITCODE -ne 0) { throw "Backend tests failed." }
 ```
+
+> ### ⚠️ `dotnet test` does **not** run these tests
+>
+> **Do not use `dotnet test` on this project, and never read its exit code
+> as a test result.** Both test projects in this repository are custom
+> console runners, and both are explicitly marked as **not** being VSTest
+> projects:
+>
+> | | `HotWaterGas_BE.Tests` | `HotWaterGas_BE.IntegrationTests` |
+> | --- | --- | --- |
+> | `<IsTestProject>` | `false` | `false` |
+> | Test adapter configured | **none** | **none** |
+> | `PackageReference` entries | **0** | 0 of its own |
+> | `dotnet test` behaviour | restores, then **executes zero tests** | not run |
+>
+> With no test adapter and no `IsTestProject` marker, VSTest discovers
+> nothing to execute. On 2026-12-07 `dotnet test` on this project
+> **returned exit code `0` while running zero tests** — a *false green*.
+> Its `0` means "nothing failed to run", **not** "all tests passed".
+>
+> **The authoritative verification is the console runner.** Run it with
+> `dotnet run --project …` (or execute the built
+> `HotWaterGas_BE.Tests.exe` directly) and then confirm **both** of these:
+>
+> 1. the runner's own summary line — `Tests: N   Passed: N   Failed: 0
+>    Skipped: 0` — reports the expected number of tests, and
+> 2. the process exit code is `0`.
+>
+> Checking only the exit code is not enough: a runner that failed to start,
+> or that discovered no tests, could also exit `0`. Always read the summary.
 
 To build only:
 
@@ -96,6 +156,10 @@ This runner is deliberately small: explicit registration, a handful of
 assertions, per-test reporting, and a non-zero exit code on failure. It
 is **not** a general-purpose framework.
 
+Because there is no test adapter, `dotnet test` cannot discover anything
+here and will report success without running a single test — see the
+[`dotnet test` warning](#running-the-tests) under **Running the tests**.
+
 **If the offline situation changes**, this project can be replaced by a
 standard xUnit project without rewriting the tests. Each test is a plain
 method that throws on failure, so the bodies port over directly; only
@@ -118,6 +182,8 @@ the `[Fact]` attributes and the runner entry point need to change.
 | Failure classification | `AiFailureClassificationTests.cs` | The upstream-failure classifier: the permanent/transient split, the envelope code, the status fallback, and the retry-versus-fail decision. |
 | Job API DTO contract | `JobDtoContractTests.cs` | The job API's request and response shapes, and their separation from the retired v1/v2 DTO types. |
 | AI job routing | `AiGenerationJobRoutingTests.cs` | The job controller's routes, its Admin-role requirement, and the absence of the retired synchronous generation endpoint. |
+| Empty-body retry compatibility | `AiGenerationJobEmptyBodyCompatibilityTests.cs` | The HTTP-level compatibility check for a legacy body-less retry, booted as a real in-process Kestrel host with the real MVC pipeline: that a `POST {id}/retry` with no content at all — and one with an empty JSON body — is **not** answered with 404, and that it reaches the action method at all. The discriminator is 503 (the controller's own feature gate answered it) versus 400 (the model-binding pipeline rejected it before the controller saw it), so the remedy decision stays evidence-based rather than assumed. |
+| Retry identity contract | `AiGenerationJobRetryIdentityTests.cs` | The atomic Steam identity contract for the manual retry: no request — or an empty request — resolves to the replaced job's legacy identity rather than being rejected; a complete valid pair is accepted and the name is trimmed before it is stored; a half-supplied pair (App ID without a name, name without an App ID, an empty or whitespace-only name) is rejected; and an App ID outside the contract range is rejected — so a partial pair never silently reuses the replaced job's identity. |
 | Worker lifecycle | `AiGenerationWorkerLifecycleTests.cs` | The worker's claim loop, the single global slot, the retry and backoff, the upstream call's own budget, and the shutdown drain. |
 | Worker drain lifecycle | `AiGenerationWorkerDrainTests.cs` | The graceful-drain path: the drain token is separate from the host stopping token, the drain completes or times out, and the terminal write precedes the slot release. |
 | AI generation hub | `AiGenerationHubTests.cs` | The SignalR hub: Admin-only authorization, the server-derived group identity, the minimal notification payload, and the hub-path-only query-token behaviour. |
@@ -125,6 +191,9 @@ the `[Fact]` attributes and the runner entry point need to change.
 | Retention cleanup | `AiGenerationJobCleanupTests.cs` | The S7 retention sweep: the eligibility predicate, the `NextAttemptAt IS NULL` protection, and the scoped-lifetime claim. |
 | Job state machine | `JobStateMachineTests.cs` | The legal and illegal job transitions, the terminal-never-reactivates invariant, and each transition's column side effects. |
 | Worker cancellation | `AiGenerationWorkerCancellationTests.cs` | Queued cancellation never reaches upstream, the terminal cancellation write precedes the slot release, and an aborted upstream call is a shutdown rather than a retry. |
+| AI draft product name | `AiDraftProductNameTests.cs` | The product name that belongs to a persisted AI draft: that it is read from the Steam **title evidence** rather than from the App ID or the job's own name, that a `Create` job falls back to its own name only when there is no title evidence, that an `Edit` job never falls back to the product row's name, that truncated, blank, or unrelated-field evidence yields no name at all, that a legacy draft with no name still deserialises and round-trips, and that no database column is needed — the name travels inside the draft's own schemaless `jsonb` payload. |
+| Startup schema check | `AiGenerationJobSchemaCheckTests.cs` | The S3-1 startup schema check for the AI generation job table: the four required outcomes (present, missing, disabled, unreachable), the distinctness of the two blocking diagnostics, the read-only and search_path-respecting shape of the catalog statement, and the gate's placement before `app.Run()`. |
+| Health checks | `HealthCheckEndpointTests.cs` | The S3-2 liveness and readiness endpoints, exercised through a real in-process Kestrel host over a fake connectivity probe: liveness is independent of the database, readiness depends on it, the readiness timeout is bounded and configurable, the two endpoints have distinct semantics, the responses expose no connection detail, and the Docker `HEALTHCHECK` targets readiness with a timeout that exceeds the endpoint's maximum bound. |
 
 ## The JWT challenge tests
 
@@ -154,10 +223,10 @@ copying content to a stream.` — the dropped connection, reproduced.
 The host binds `127.0.0.1` on an OS-assigned port only. No external
 network, no database, and no other service is contacted.
 
-### The two accepted failures
+### The two formerly failing tests
 
-Two of the tests in this file **currently fail**, and have done so since
-before the asynchronous AI generation work began:
+Two of the tests in this file **used to fail**, and had done so since before
+the asynchronous AI generation work began:
 
 ```
 FAIL  an expired token yields a 401 JSON body and the connection is not dropped
@@ -176,18 +245,52 @@ cannot be set because the response has already started."*, and the client
 observes a dropped connection — exactly the symptom
 `HttpRequestException: Error while copying content to a stream.` reports.
 
-**Impact.** The failure is confined to the **response transport** on the
-non-hub path: the 401 status and the JSON error body are written, but the
-client sees the connection dropped instead of receiving them. It does not
-affect authentication decisions, the hub path, or any other route.
+**Impact of the defect.** The failure was confined to the **response
+transport** on the non-hub path: the 401 status and the JSON error body
+were written, but the client saw the connection dropped instead of
+receiving them. It did not affect authentication decisions, the hub path,
+or any other route.
 
-**Status.** These are the two **accepted baseline failures**. The suite's
-result is therefore **483 tests — 481 passed, 2 failed** — and the runner
-exits `1`. They are deterministic, not flaky. The hub path does **not**
-have this defect: `OnAuthenticationFailed` parks the failure in
-`HttpContext.Items` and `OnChallenge` writes it exactly once with
-`HandleResponse()`, and the hub-path tests for an invalid and an expired
-query token both pass with a clean 401.
+**The fix.** The production handler in
+`HotWaterGas_BE/Config/JwtSetupExtensions.cs` was changed to address exactly
+this: the challenge response is now written by `OnChallenge` through
+`WriteChallengeErrorAsync`, which guards on `Response.HasStarted` and calls
+`context.HandleResponse()` to mark the challenge as handled. The hub path
+was never affected by the defect — `OnAuthenticationFailed` parks the failure
+in `HttpContext.Items` and `OnChallenge` writes it exactly once with
+`HandleResponse()`.
+
+### Verified behaviour
+
+Both formerly failing tests were re-run on **2026-12-07** (Phase 2C-3) and
+now **pass**:
+
+| Test | Verified result |
+| --- | --- |
+| `an expired token yields a 401 JSON body and the connection is not dropped` | ✅ **PASS** — the client receives the 401 JSON body, and the connection is **not** dropped |
+| `a tampered token yields INVALID_TOKEN and the connection is not dropped` | ✅ **PASS** — the client receives the `INVALID_TOKEN` response, and the connection is **not** dropped |
+
+All **18** tests of the `JWT challenge` suite passed in that run.
+
+The dropped-connection symptom is therefore no longer observable on the
+non-hub header-token path: the challenge is marked as handled, so the
+framework's challenge handler does not assign a status code onto an
+already-started response.
+
+**Scope of this claim.** This is a statement about the **bearer challenge
+path** exercised by this suite, and nothing more. It does not assert that
+the application's endpoints are protected, that the role check is enforced,
+or that any middleware beyond the JWT bearer handler behaves correctly —
+the host used here mounts a single trivial protected endpoint and does not
+mount the application's controllers, middleware, or database. See
+[Known limitations](#known-limitations), item 7, for what this suite
+deliberately does not cover.
+
+**Consequence for the runner's exit code.** While the two failures were
+present, the runner exited `1` even though every other test passed. With
+the fix in place and the two tests passing, the suite's exit code was `0`
+in the Phase 2C-3 run — see
+[Verified result](#verified-result).
 
 ## Test isolation
 
@@ -224,9 +327,45 @@ and runs against the real production assemblies.
 To verify:
 
 ```powershell
-Get-ChildItem "HotWaterGas_BE\HotWaterGas_BE.Tests\bin\Debug\net8.0" -Filter "appsettings*.json"
+# The authoritative check is MSBuild's own record of what the current build
+# copied into the output directory. It must contain no `appsettings` entry.
+Select-String -Path `
+  "HotWaterGas_BE\HotWaterGas_BE.Tests\obj\Debug\net8.0\HotWaterGas_BE.Tests.csproj.FileListAbsolute.txt" `
+  -Pattern "appsettings"
 # -> no output
 ```
+
+The current file-list record contains **58** `net8.0` output entries and
+**zero** `appsettings` entries, which is what the target above produces.
+
+> **Stale residue in `bin/`.** An earlier verification step looked at the
+> *output* directory instead:
+>
+> ```powershell
+> Get-ChildItem "HotWaterGas_BE\HotWaterGas_BE.Tests\bin\Debug\net8.0" -Filter "appsettings*.json"
+> # -> no output
+> ```
+>
+> On a workspace that has not been cleaned since **2026-11-11** — the date
+> the isolation target was committed — that command still lists two files:
+> `appsettings.json` and `appsettings.Production.json`. They are
+> **stale residue from a build that predates the target**, not evidence
+> that the target is ineffective:
+>
+> * both files' timestamps (`2026-10-29` and `2026-11-09`) predate the
+>   target's commit date of `2026-11-11`;
+> * their size and timestamp match their source files in
+>   `HotWaterGas_BE/`, i.e. they are copies from that earlier build;
+> * the current MSBuild file-list record, above, lists **zero**
+>   `appsettings` entries;
+> * the equivalent `HotWaterGas_BE.IntegrationTests\bin\` output contains
+>   **zero** `appsettings*.json` files.
+>
+> The `bin/` directory is not cleaned between builds, so these copies
+> persist on disk after the target takes effect. The
+> `FileListAbsolute.txt` check is the one that reflects the current build.
+> The stale files have deliberately been left in place; removing them is a
+> separate, explicitly authorized cleanup action.
 
 ### 2. The test host's configuration isolation
 
@@ -314,10 +453,12 @@ injected value reached the application configuration:
 
 These injection experiments were last executed against the suite as it
 stood at that time, so the table above is a record of that run rather
-than a claim about the current suite size. The current suite size is
-**483 tests** (21 suites; 481 pass, and the 2 accepted JWT challenge
-failures are described under
-[The JWT challenge tests](#the-jwt-challenge-tests)).
+than a claim about the current suite size. The suite now registers
+**26 suites** (see [What is covered](#what-is-covered)), and its most
+recent verification — on **2026-12-07** — executed **605 tests**, all of
+which passed; see [Verified result](#verified-result). The two JWT
+challenge tests that formerly failed now pass; they are described under
+[The JWT challenge tests](#the-jwt-challenge-tests).
 
 The guarantee does **not** rest on that experiment alone. The isolation
 guard `AssertNoProductionConfiguration` runs on **every** invocation of

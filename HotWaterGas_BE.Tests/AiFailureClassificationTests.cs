@@ -51,6 +51,119 @@ public static class AiFailureClassificationTests
         RegisterThePublicHttpBehaviourIsPreserved();
         RegisterTheHelperIsHttpFree();
         RegisterTheMissingDescriptionCondition();
+        RegisterTheInvalidProviderOutputCondition();
+    }
+
+    // ── The invalid-provider-output condition ─────────────────────────────
+
+    /// <summary>
+    /// The provider answered, but its answer could not be turned into a
+    /// description. The Admin-facing message must name that real cause
+    /// rather than describing a service outage that never happened.
+    /// </summary>
+    private static void RegisterTheInvalidProviderOutputCondition()
+    {
+        TestRunner.Test(Suite, "The invalid-provider-output message names the real cause", () =>
+        {
+            var failure = AiUpstreamFailureClassifier.ClassifyFromCode(
+                502, "invalid_provider_output");
+
+            Assert.Equal(AiErrorMessages.UpstreamInvalidOutput, failure.Message,
+                "the Admin sees the dedicated message");
+            Assert.Contains(failure.Message, "invalid or incomplete",
+                "the message names the invalid or incomplete response");
+            Assert.Contains(failure.Message, "try again",
+                "the message tells the Admin they may try again");
+        });
+
+        TestRunner.Test(Suite, "The invalid-provider-output message does not claim an outage", () =>
+        {
+            // The misleading message said the service was "currently
+            // unavailable". The service was available and answered: the
+            // content of one answer was unusable. Telling the Admin the
+            // service is down both misdescribes the failure and points
+            // them at the wrong remedy.
+            var failure = AiUpstreamFailureClassifier.ClassifyFromCode(
+                502, "invalid_provider_output");
+
+            Assert.DoesNotContain(failure.Message, "unavailable",
+                "the message does not claim the service is unavailable");
+            Assert.DoesNotContain(failure.Message, "unreachable",
+                "the message does not claim the service is unreachable");
+            Assert.DoesNotContain(failure.Message, "currently",
+                "the message does not describe a temporary condition");
+            Assert.NotEqual(AiErrorMessages.UpstreamUnavailable, failure.Message,
+                "the message is not the generic unavailable message");
+        });
+
+        TestRunner.Test(Suite, "The invalid-provider-output message leaks no internals", () =>
+        {
+            const string upstreamText =
+                "ollama done_reason=length content_chars=4096 provider=qwen3:8b token=abc123";
+
+            var failure = AiUpstreamFailureClassifier.ClassifyFromBody(
+                502,
+                $"{{\"code\":\"invalid_provider_output\",\"message\":\"{upstreamText}\"}}");
+
+            Assert.DoesNotContain(failure.Message, upstreamText,
+                "the raw upstream message is never echoed");
+            Assert.DoesNotContain(failure.Message, "done_reason",
+                "no provider diagnostic detail escapes");
+            Assert.DoesNotContain(failure.Message, "qwen3:8b",
+                "no model identifier escapes");
+            Assert.DoesNotContain(failure.Message, "content_chars",
+                "no diagnostic metadata escapes");
+            Assert.DoesNotContain(failure.Message, "abc123",
+                "no token escapes");
+            Assert.DoesNotContain(failure.Message, "Traceback",
+                "no stack trace escapes");
+        });
+
+        TestRunner.Test(Suite, "The invalid-provider-output classification is unchanged", () =>
+        {
+            // The message changed. The classification and the
+            // retryability did not: an unparseable provider answer is
+            // still a permanent failure with its own stable job code.
+            var failure = AiUpstreamFailureClassifier.ClassifyFromCode(
+                502, "invalid_provider_output");
+
+            Assert.Equal(AiGenerationJobErrorCodes.UpstreamInvalidResponse, failure.ErrorCode,
+                "the job error code is unchanged");
+            Assert.False(failure.IsRetryable,
+                "the condition remains permanent");
+            Assert.Equal(502, failure.Status,
+                "the public status is unchanged");
+        });
+
+        TestRunner.Test(Suite, "The invalid-provider-output condition is distinct from the transient 502", () =>
+        {
+            // The two 502s must remain distinguishable: one is a
+            // genuinely unavailable provider, the other is a provider
+            // that answered unusably.
+            var invalidOutput = AiUpstreamFailureClassifier.ClassifyFromCode(
+                502, "invalid_provider_output");
+            var unavailable = AiUpstreamFailureClassifier.ClassifyFromCode(
+                502, "provider_unavailable");
+
+            Assert.NotEqual(unavailable.ErrorCode, invalidOutput.ErrorCode,
+                "the two conditions carry different job error codes");
+            Assert.NotEqual(unavailable.Message, invalidOutput.Message,
+                "the two conditions carry different messages");
+            Assert.True(unavailable.IsRetryable,
+                "a genuinely unavailable provider is still retryable");
+            Assert.False(invalidOutput.IsRetryable,
+                "an invalid provider output is still permanent");
+        });
+
+        TestRunner.Test(Suite, "The generic 502 keeps its own message", () =>
+        {
+            // The dedicated branch must not swallow the other 502s.
+            var unavailable = AiUpstreamFailureClassifier.ClassifyFromCode(
+                502, "provider_unavailable");
+
+            Assert.Equal(AiErrorMessages.UpstreamUnavailable, unavailable.Message,
+                "the transient provider failure keeps the unavailable message");
+        });
     }
 
     // ── The missing-description condition ────────────────────────────────

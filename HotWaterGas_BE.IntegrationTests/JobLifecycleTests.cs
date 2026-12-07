@@ -1038,6 +1038,165 @@ public sealed class JobLifecycleTests
                 async () => await service.RetryJobAsync(admin, jobId),
                 "the retry of an active job was refused");
         });
+
+        // ── The retry's Steam identity ────────────────────────────────
+        //
+        // The identity pair is resolved BEFORE the job is loaded, so a
+        // malformed pair is refused without touching the database. The
+        // three properties below are the ones the database alone can
+        // prove: the replacement's stored identity, the replaced job's
+        // immutability, and the Admin's one-active-job slot.
+
+        TestRunner.Test(Suite, "A retry with a replacement identity stores the supplied pair and leaves the replaced job untouched", async () =>
+        {
+            await _schema.ResetAsync();
+
+            var roleId = await _schema.SeedRoleAsync();
+            var admin = await _schema.SeedAdminAsync(roleId);
+            var productId = await _schema.SeedProductAsync("The original product");
+
+            var originalId = await _schema.SeedJobAsync(
+                admin,
+                status: AiGenerationJobStatuses.Failed,
+                createdAt: DateTime.UtcNow.AddMinutes(-30),
+                operationType: AiGenerationJobOperationTypes.Edit,
+                productId: productId,
+                productName: "The original game");
+
+            await using var context = _schema.CreateContext();
+            var service = new AiGenerationJobService(context);
+
+            var replacement = await service.RetryJobAsync(
+                admin,
+                originalId,
+                new AdminAiRetryGenerationJobRequest
+                {
+                    SteamAppId = 570,
+                    ProductName = "  Dota 2  ",
+                });
+
+            // The replacement carries the SUPPLIED identity, trimmed.
+            Assert.Equal(570, replacement.SteamAppId, "the replacement carries the supplied App ID");
+            Assert.Equal("Dota 2", replacement.ProductName, "the replacement carries the trimmed supplied name");
+            Assert.Equal(productId, replacement.ProductId, "the product link is preserved");
+            Assert.Equal(AiGenerationJobOperationTypes.Edit, replacement.OperationType, "the operation type is preserved");
+
+            // The replacement links back to the replaced job.
+            Assert.Equal(
+                originalId.ToString("N"),
+                replacement.ReplacementJobId!.Value.ToString("N"),
+                "the replacement links back to the job it replaces");
+
+            // The replaced job is untouched — its identity, its status and
+            // its replacement link are all exactly as they were.
+            var original = await LoadAsync(originalId);
+
+            Assert.NotNull(original, "the replaced job survives");
+            Assert.Equal(440, original!.SteamAppId, "the replaced job keeps its App ID");
+            Assert.Equal("The original game", original.ProductName, "the replaced job keeps its product name");
+            Assert.Equal(AiGenerationJobStatuses.Failed, original.Status, "the replaced job is still Failed");
+            Assert.Null(original.ReplacementJobId, "the replaced job's replacement link is untouched");
+
+            // Only one new row was created.
+            Assert.Equal(2, await _schema.CountJobsAsync(), "exactly one row was added");
+        });
+
+        TestRunner.Test(Suite, "A retry with no identity keeps the replaced job's identity", async () =>
+        {
+            await _schema.ResetAsync();
+
+            var roleId = await _schema.SeedRoleAsync();
+            var admin = await _schema.SeedAdminAsync(roleId);
+
+            var originalId = await _schema.SeedJobAsync(
+                admin,
+                status: AiGenerationJobStatuses.Failed,
+                createdAt: DateTime.UtcNow.AddMinutes(-30),
+                productName: "The original game");
+
+            await using var context = _schema.CreateContext();
+            var service = new AiGenerationJobService(context);
+
+            var replacement = await service.RetryJobAsync(admin, originalId);
+
+            Assert.Equal(440, replacement.SteamAppId, "the App ID comes from the replaced job");
+            Assert.Equal("The original game", replacement.ProductName, "the product name comes from the replaced job");
+        });
+
+        TestRunner.Test(Suite, "A refused retry creates no row and consumes no active-job slot", async () =>
+        {
+            await _schema.ResetAsync();
+
+            var roleId = await _schema.SeedRoleAsync();
+            var admin = await _schema.SeedAdminAsync(roleId);
+
+            var originalId = await _schema.SeedJobAsync(
+                admin,
+                status: AiGenerationJobStatuses.Failed,
+                createdAt: DateTime.UtcNow.AddMinutes(-30),
+                productName: "The original game");
+
+            await using var context = _schema.CreateContext();
+            var service = new AiGenerationJobService(context);
+
+            // An App ID without a name is refused.
+            var error = await Assert.ThrowsAsync<Services.Implementations.ApiException>(
+                async () => await service.RetryJobAsync(
+                    admin,
+                    originalId,
+                    new AdminAiRetryGenerationJobRequest { SteamAppId = 570 }),
+                "a partial identity is refused");
+
+            Assert.Equal(400, error.StatusCode, "the refusal is a bad request");
+
+            // A name without an App ID is refused — including a blank one.
+            await Assert.ThrowsAsync<Services.Implementations.ApiException>(
+                async () => await service.RetryJobAsync(
+                    admin,
+                    originalId,
+                    new AdminAiRetryGenerationJobRequest { ProductName = "Dota 2" }),
+                "a name without an App ID is refused");
+
+            await Assert.ThrowsAsync<Services.Implementations.ApiException>(
+                async () => await service.RetryJobAsync(
+                    admin,
+                    originalId,
+                    new AdminAiRetryGenerationJobRequest { ProductName = "   " }),
+                "a whitespace-only name is refused");
+
+            // An out-of-range App ID is refused.
+            await Assert.ThrowsAsync<Services.Implementations.ApiException>(
+                async () => await service.RetryJobAsync(
+                    admin,
+                    originalId,
+                    new AdminAiRetryGenerationJobRequest
+                    {
+                        SteamAppId = int.MinValue,
+                        ProductName = "Dota 2",
+                    }),
+                "an out-of-range App ID is refused");
+
+            // Nothing was created, and the replaced job is untouched.
+            Assert.Equal(1, await _schema.CountJobsAsync(), "no row was created");
+
+            var original = await LoadAsync(originalId);
+
+            Assert.NotNull(original, "the replaced job survives");
+            Assert.Equal(440, original!.SteamAppId, "the replaced job keeps its App ID");
+            Assert.Equal("The original game", original.ProductName, "the replaced job keeps its product name");
+            Assert.Null(original.ReplacementJobId, "the replaced job's replacement link is untouched");
+
+            // The Admin's one-active-job slot is untouched: a valid retry
+            // now succeeds, which it could not if the slot had been
+            // consumed by a refused request.
+            await using var slot = _schema.CreateContext();
+            {
+                var service2 = new AiGenerationJobService(slot);
+                var replacement = await service2.RetryJobAsync(admin, originalId);
+
+                Assert.Equal(AiGenerationJobStatuses.Queued, replacement.Status, "the slot was not consumed");
+            }
+        });
     }
 
     // ---------------------------------------------------------------------

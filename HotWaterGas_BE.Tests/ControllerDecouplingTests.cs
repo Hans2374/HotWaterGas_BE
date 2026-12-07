@@ -237,7 +237,7 @@ public static class ControllerDecouplingTests
     /// </summary>
     private static void RegisterRouteIntegrity()
     {
-        TestRunner.Test(Suite, "The job controller publishes exactly the six documented routes", () =>
+        TestRunner.Test(Suite, "The job controller publishes exactly the seven documented routes", () =>
         {
             var routes = typeof(AdminAiGenerationJobsController)
                 .GetMethods()
@@ -246,13 +246,14 @@ public static class ControllerDecouplingTests
                 .OrderBy(r => r, StringComparer.Ordinal)
                 .ToList();
 
-            Assert.Equal(6, routes.Count,
-                "the six documented routes, found: " + string.Join(", ", routes));
+            Assert.Equal(7, routes.Count,
+                "the seven documented routes, found: " + string.Join(", ", routes));
 
             Assert.Contains(routes, "POST ", "the create route");
             Assert.Contains(routes, "GET active", "the active route");
             Assert.Contains(routes, "GET {id:guid}", "the get-by-id route");
             Assert.Contains(routes, "PUT {id:guid}/draft", "the draft route");
+            Assert.Contains(routes, "DELETE {id:guid}/draft", "the draft-discard route");
             Assert.Contains(routes, "POST {id:guid}/cancel", "the cancel route");
             Assert.Contains(routes, "POST {id:guid}/retry", "the retry route");
         });

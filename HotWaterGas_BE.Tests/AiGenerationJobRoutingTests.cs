@@ -18,7 +18,7 @@ using Services.Interfaces;
 namespace HotWaterGas_BE.Tests;
 
 /// <summary>
-/// Routing regression tests for the S3 REST API: the six job routes exist,
+/// Routing regression tests for the S3 REST API: the seven job routes exist,
 /// and the two retired synchronous generation routes are permanently gone.
 /// </summary>
 /// <remarks>
@@ -76,7 +76,7 @@ public static class AiGenerationJobRoutingTests
 
         TestRunner.Test(
             "AI job routing",
-            "the six job routes are routed and require the Admin role",
+            "the seven job routes are routed and require the Admin role",
             async () =>
             {
                 await using var server = await RoutingServer.StartAsync();
@@ -132,11 +132,17 @@ public static class AiGenerationJobRoutingTests
 
                 Assert.NotEqual(404, (int)retry.StatusCode,
                     "the retry route matches an endpoint");
+
+                using var discard = await client.DeleteAsync(
+                    $"/api/admin/ai-generation-jobs/{jobId}/draft");
+
+                Assert.NotEqual(404, (int)discard.StatusCode,
+                    "the draft-discard route matches an endpoint");
             });
 
         TestRunner.Test(
             "AI job routing",
-            "the six job routes require the Admin role",
+            "the seven job routes require the Admin role",
             async () =>
             {
                 await using var server = await RoutingServer.StartAsync();

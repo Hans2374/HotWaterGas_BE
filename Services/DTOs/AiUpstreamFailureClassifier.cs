@@ -409,6 +409,23 @@ public static class AiUpstreamFailureClassifier
             return (503, AiErrorMessages.UpstreamRateLimited);
         }
 
+        // 499 — the upstream's own cancellation code.
+        //
+        // The Python service raises HTTP 499 with the
+        // `generation_cancelled` code when the generation was cancelled
+        // — either because the .NET client abandoned the request, or
+        // because the request was cancelled deliberately.
+        //
+        // The status is **not** an error status: the request was
+        // abandoned by the caller, and the upstream was not at fault.
+        // The public status is therefore 499, unchanged, so the caller
+        // can tell a cancellation from an outage — and the message says
+        // what happened instead of blaming the upstream.
+        if (status == 499)
+        {
+            return (499, AiErrorMessages.GenerationCancelled);
+        }
+
         // 500 — Python's internal_token_not_configured.
         if (status == 500)
         {
@@ -452,6 +469,23 @@ public static class AiUpstreamFailureClassifier
             if (envelopeCode == "steam_no_description")
             {
                 return (502, AiErrorMessages.SteamNoDescription);
+            }
+
+            // The provider answered, but its answer could not be turned
+            // into a description: the output was malformed, incomplete
+            // or otherwise unusable.
+            //
+            // The status stays a 502 — the existing convention for "the
+            // upstream could not give us what we needed" — but the
+            // message names the real cause. It must not say the service
+            // is unavailable: the service was available and answered,
+            // and the condition is not a transient outage. Telling the
+            // Admin that the service is "currently unavailable" both
+            // misdescribes the failure and points them at the wrong
+            // remedy.
+            if (envelopeCode == "invalid_provider_output")
+            {
+                return (502, AiErrorMessages.UpstreamInvalidOutput);
             }
 
             return (502, AiErrorMessages.UpstreamUnavailable);
@@ -598,6 +632,23 @@ public static class AiUpstreamFailureClassifier
             return (AiGenerationJobErrorCodes.UpstreamUnavailable, true);
         }
 
+        // ── The generation was cancelled ────────────────────────────────
+        //
+        // The upstream's `generation_cancelled` code. It is **not** a
+        // failure and it is **not** retryable: the generation was
+        // abandoned on purpose, and starting another one would start
+        // work nobody asked for.
+        //
+        // The worker normally reaches the cancelled state through its
+        // own cancellation acknowledgement, so this code is only
+        // reached when the upstream cancelled on its own — for example
+        // because the .NET client abandoned the request before the
+        // worker had written the durable cancellation flag.
+        if (code == "generation_cancelled")
+        {
+            return (AiGenerationJobErrorCodes.GenerationCancelled, false);
+        }
+
         return null;
     }
 
@@ -648,6 +699,11 @@ public static class AiUpstreamFailureClassifier
 
             case 504:
                 return (AiGenerationJobErrorCodes.UpstreamTimeout, true);
+
+            case 499:
+                // The request was abandoned by the caller. It is not a
+                // failure and it is never retried.
+                return (AiGenerationJobErrorCodes.GenerationCancelled, false);
 
             default:
                 return null;

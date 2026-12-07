@@ -27,8 +27,14 @@ public sealed class FakeAiGenerationJobService : IAiGenerationJobService
     /// <summary>The creation requests the controller passed.</summary>
     public List<AdminAiCreateGenerationJobRequest> CreateRequests { get; } = new();
 
+    /// <summary>The retry requests the controller passed.</summary>
+    public List<AdminAiRetryGenerationJobRequest?> RetryRequests { get; } = new();
+
     /// <summary>The drafts the controller asked to persist.</summary>
     public List<string> Drafts { get; } = new();
+
+    /// <summary>The job ids the controller asked to discard the draft of.</summary>
+    public List<Guid> Discards { get; } = new();
 
     /// <summary>The cancellation tokens the controller forwarded.</summary>
     public List<CancellationToken> CancellationTokens { get; } = new();
@@ -47,6 +53,9 @@ public sealed class FakeAiGenerationJobService : IAiGenerationJobService
 
     /// <summary>The job returned by <see cref="SaveDraftAsync"/>.</summary>
     public AiGenerationJobs? JobToSaveDraft { get; set; }
+
+    /// <summary>The job returned by <see cref="DiscardDraftAsync"/>.</summary>
+    public AiGenerationJobs? JobToDiscardDraft { get; set; }
 
     /// <summary>The outcome of <see cref="RequestCancellationAsync"/>.</summary>
     public (AiGenerationJobs Job, bool AlreadyCancelled)? CancellationToReturn { get; set; }
@@ -118,6 +127,21 @@ public sealed class FakeAiGenerationJobService : IAiGenerationJobService
         return Task.FromResult(JobToSaveDraft);
     }
 
+    public Task<AiGenerationJobs?> DiscardDraftAsync(
+        Guid ownerId,
+        Guid jobId,
+        CancellationToken cancellationToken = default)
+    {
+        OwnerIds.Add(ownerId);
+        JobIds.Add(jobId);
+        Discards.Add(jobId);
+        CancellationTokens.Add(cancellationToken);
+
+        ThrowIfConfigured();
+
+        return Task.FromResult(JobToDiscardDraft);
+    }
+
     public Task<(AiGenerationJobs Job, bool AlreadyCancelled)> RequestCancellationAsync(
         Guid ownerId,
         Guid jobId,
@@ -138,10 +162,12 @@ public sealed class FakeAiGenerationJobService : IAiGenerationJobService
     public Task<AiGenerationJobs> RetryJobAsync(
         Guid ownerId,
         Guid jobId,
+        AdminAiRetryGenerationJobRequest? request = null,
         CancellationToken cancellationToken = default)
     {
         OwnerIds.Add(ownerId);
         JobIds.Add(jobId);
+        RetryRequests.Add(request);
         CancellationTokens.Add(cancellationToken);
 
         ThrowIfConfigured();

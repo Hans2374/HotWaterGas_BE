@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.IdentityModel.Tokens.Jwt;
 using System.Net;
 using System.Net.Http.Headers;
@@ -133,6 +134,330 @@ public static class JwtChallengeTests
             });
 
         RegisterHubQueryTokenTests();
+        RegisterDeferredFailureTests();
+    }
+
+    // ---------------------------------------------------------------------
+    // The T-1 .. T-6 regressions for the single-response-owner invariant.
+    // ---------------------------------------------------------------------
+
+    /// <summary>
+    /// The regressions that lock down the invariant introduced by the JWT
+    /// challenge fix: the 401 response is written exactly once, by exactly
+    /// one component, and a failed token never prevents an anonymous endpoint
+    /// from serving its normal response.
+    /// </summary>
+    private static void RegisterDeferredFailureTests()
+    {
+        // ── T-1 ───────────────────────────────────────────────────────
+        // An expired token on an ANONYMOUS endpoint must not fault the
+        // response. The endpoint permits anonymous access, so the request
+        // is authorized and the endpoint must serve its normal response.
+        //
+        // Before the fix, OnAuthenticationFailed wrote the 401 body eagerly,
+        // which started the response; the framework then failed to assign the
+        // status code and the connection was dropped — even though the
+        // endpoint never required authentication in the first place.
+        TestRunner.Test(
+            "JWT challenge",
+            "an expired token on a public endpoint does not fault the response",
+            async () =>
+            {
+                await using var server = await JwtServer.StartAsync();
+                using var client = server.CreateClient();
+
+                client.DefaultRequestHeaders.Authorization =
+                    new AuthenticationHeaderValue("Bearer", server.CreateExpiredToken());
+
+                using var response = await client.GetAsync("/api/public");
+                string body = await response.Content.ReadAsStringAsync();
+
+                // The endpoint's NORMAL successful response — not merely the
+                // absence of a transport exception.
+                Assert.Equal(200, (int)response.StatusCode,
+                    "the public endpoint served its normal response");
+                Assert.Contains(body, "public-endpoint-reached",
+                    "the public endpoint's own body was returned");
+
+                // The response must not have been turned into a 401 by the
+                // failed token.
+                Assert.DoesNotContain(body, "TOKEN_EXPIRED",
+                    "the failed token did not force a challenge");
+            });
+
+        // ── T-2 ───────────────────────────────────────────────────────
+        // A malformed token must produce a clean 401 with INVALID_TOKEN,
+        // not a dropped connection.
+        //
+        // Two shapes are covered, because they fail validation differently:
+        //   * a token with JWT segment structure but invalid content — the
+        //     handler reads it and the parse throws, so OnAuthenticationFailed
+        //     classifies it;
+        //   * a string with no JWT structure at all — no validator can read
+        //     it, so the challenge classifies it.
+        // Both must yield the same stable error code.
+        TestRunner.Test(
+            "JWT challenge",
+            "a malformed token yields INVALID_TOKEN and the connection is not dropped",
+            async () =>
+            {
+                await using var server = await JwtServer.StartAsync();
+                using var client = server.CreateClient();
+
+                foreach (string malformed in new[] { "aaa.bbb.ccc", "not-a-jwt-at-all" })
+                {
+                    using var request = new HttpRequestMessage(HttpMethod.Get, "/api/protected");
+                    request.Headers.TryAddWithoutValidation("Authorization", "Bearer " + malformed);
+
+                    using var response = await client.SendAsync(request);
+                    string body = await response.Content.ReadAsStringAsync();
+
+                    Assert.Equal(401, (int)response.StatusCode,
+                        $"the response is a clean 401 for '{malformed}'");
+                    Assert.Contains(body, "INVALID_TOKEN",
+                        $"the invalid-token error code is returned for '{malformed}'");
+                }
+            });
+
+        // ── T-3 ───────────────────────────────────────────────────────
+        // A bearer token that is present but carries no token value must
+        // produce a clean 401 with INVALID_TOKEN.
+        TestRunner.Test(
+            "JWT challenge",
+            "a whitespace-only bearer token yields INVALID_TOKEN",
+            async () =>
+            {
+                await using var server = await JwtServer.StartAsync();
+                using var client = server.CreateClient();
+
+                // TryAddWithoutValidation so the whitespace reaches the
+                // server exactly as written.
+                using var request = new HttpRequestMessage(HttpMethod.Get, "/api/protected");
+                request.Headers.TryAddWithoutValidation("Authorization", "Bearer    ");
+
+                using var response = await client.SendAsync(request);
+                string body = await response.Content.ReadAsStringAsync();
+
+                Assert.Equal(401, (int)response.StatusCode, "the response is a clean 401");
+                Assert.Contains(body, "INVALID_TOKEN",
+                    "the invalid-token error code is returned");
+            });
+
+        // ── T-4 ───────────────────────────────────────────────────────
+        // An authenticated caller WITHOUT the required role receives a 403
+        // with a JSON body.
+        //
+        // The role requirement is enforced by the authorization policy; the
+        // test proves the policy still denies the request. The handler only
+        // DESCRIBES the denial — it does not weaken it, and the status code
+        // stays 403 because the caller is authenticated.
+        TestRunner.Test(
+            "JWT challenge",
+            "an authenticated non-admin receives a 403 JSON body",
+            async () =>
+            {
+                await using var server = await JwtServer.StartAsync();
+                using var client = server.CreateClient();
+
+                client.DefaultRequestHeaders.Authorization =
+                    new AuthenticationHeaderValue("Bearer", server.CreateTokenWithRole("User"));
+
+                using var response = await client.GetAsync("/api/admin-only");
+                string body = await response.Content.ReadAsStringAsync();
+
+                Assert.Equal(403, (int)response.StatusCode,
+                    "the role policy denied the request with 403");
+                Assert.Contains(body, "INSUFFICIENT_PERMISSIONS",
+                    "the insufficient-permissions error code is returned");
+                Assert.Contains(body, "message",
+                    "the 403 body carries the standard message/code JSON shape");
+            });
+
+        // ── T-5 ───────────────────────────────────────────────────────
+        // A 401 response carries the RFC 6750 challenge header.
+        TestRunner.Test(
+            "JWT challenge",
+            "a 401 response carries the WWW-Authenticate: Bearer header",
+            async () =>
+            {
+                await using var server = await JwtServer.StartAsync();
+                using var client = server.CreateClient();
+
+                client.DefaultRequestHeaders.Authorization =
+                    new AuthenticationHeaderValue("Bearer", server.CreateExpiredToken());
+
+                using var response = await client.GetAsync("/api/protected");
+                await response.Content.ReadAsStringAsync();
+
+                Assert.True(response.Headers.WwwAuthenticate.Count > 0,
+                    "the 401 response carries a WWW-Authenticate header");
+
+                string scheme = response.Headers.WwwAuthenticate.First().Scheme;
+
+                Assert.Equal("Bearer", scheme,
+                    "the WWW-Authenticate scheme is Bearer");
+            });
+
+        // ── T-6 ───────────────────────────────────────────────────────
+        // The challenge response body is written EXACTLY ONCE.
+        //
+        // This is observed by INSTRUMENTATION, not by inspecting the body:
+        // the test host wraps the response body stream in a counting stream,
+        // so the number of write operations is measured directly. A body
+        // written twice would be counted twice.
+        TestRunner.Test(
+            "JWT challenge",
+            "the challenge response body is written exactly once",
+            async () =>
+            {
+                await using var server = await JwtServer.StartAsync();
+                using var client = server.CreateClient();
+
+                client.DefaultRequestHeaders.Authorization =
+                    new AuthenticationHeaderValue("Bearer", server.CreateExpiredToken());
+
+                using var response = await client.GetAsync("/api/protected");
+                string body = await response.Content.ReadAsStringAsync();
+
+                var counter = server.GetResponseWriteCounter("/api/protected");
+
+                Assert.Equal(1, counter.WriteCount,
+                    "the response body was written exactly once");
+
+                // The single write carried the whole payload, so the body is
+                // exactly one JSON object and not two concatenated ones.
+                Assert.Equal(1, CountOccurrences(body, "{\"message\""),
+                    "the body contains exactly one JSON payload");
+
+                Assert.Contains(body, "TOKEN_EXPIRED",
+                    "the single write carried the expected error code");
+            });
+    }
+
+    /// <summary>
+    /// Count how many times a marker appears in a string.
+    /// </summary>
+    private static int CountOccurrences(string haystack, string marker)
+    {
+        int count = 0;
+        int index = 0;
+
+        while ((index = haystack.IndexOf(marker, index, StringComparison.Ordinal)) >= 0)
+        {
+            count++;
+            index += marker.Length;
+        }
+
+        return count;
+    }
+
+    // ---------------------------------------------------------------------
+    // The instrumentation that makes T-6 observable.
+    // ---------------------------------------------------------------------
+
+    /// <summary>
+    /// The number of write operations performed against one request's
+    /// response body.
+    /// </summary>
+    public sealed class ResponseWriteCounter
+    {
+        private int _writeCount;
+
+        /// <summary>The request path this counter belongs to.</summary>
+        public string Path { get; }
+
+        internal ResponseWriteCounter(string path) => Path = path;
+
+        /// <summary>
+        /// How many times the response body was written.
+        /// </summary>
+        public int WriteCount => Volatile.Read(ref _writeCount);
+
+        internal void Increment() => Interlocked.Increment(ref _writeCount);
+    }
+
+    /// <summary>
+    /// A write-counting wrapper around the real response body stream.
+    /// </summary>
+    /// <remarks>
+    /// Every write that reaches the response body is counted, so a body
+    /// written twice by two different components is counted twice. This is
+    /// what lets T-6 assert "written exactly once" rather than "the body
+    /// is not empty".
+    /// </remarks>
+    private sealed class CountingWriteStream : Stream
+    {
+        private readonly Stream _inner;
+        private readonly ResponseWriteCounter _counter;
+
+        internal CountingWriteStream(Stream inner, ResponseWriteCounter counter)
+        {
+            _inner = inner;
+            _counter = counter;
+        }
+
+        public override bool CanRead => _inner.CanRead;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => _inner.CanWrite;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() => _inner.Flush();
+
+        public override Task FlushAsync(CancellationToken cancellationToken) =>
+            _inner.FlushAsync(cancellationToken);
+
+        public override int Read(byte[] buffer, int offset, int count) =>
+            _inner.Read(buffer, offset, count);
+
+        public override long Seek(long offset, SeekOrigin origin) =>
+            throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            _counter.Increment();
+            _inner.Write(buffer, offset, count);
+        }
+
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            _counter.Increment();
+            _inner.Write(buffer);
+        }
+
+        public override Task WriteAsync(byte[] buffer, int offset, int count,
+            CancellationToken cancellationToken)
+        {
+            _counter.Increment();
+            return _inner.WriteAsync(buffer, offset, count, cancellationToken);
+        }
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer,
+            CancellationToken cancellationToken = default)
+        {
+            _counter.Increment();
+            return _inner.WriteAsync(buffer, cancellationToken);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _inner.Dispose();
+            }
+
+            base.Dispose(disposing);
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -338,15 +663,35 @@ public static class JwtChallengeTests
     private sealed class JwtServer : IAsyncDisposable
     {
         private readonly WebApplication _app;
+        private readonly ConcurrentDictionary<string, ResponseWriteCounter> _writeCounters;
 
-        private JwtServer(WebApplication app, string baseAddress)
+        private JwtServer(
+            WebApplication app,
+            string baseAddress,
+            ConcurrentDictionary<string, ResponseWriteCounter> writeCounters)
         {
             _app = app;
             BaseAddress = baseAddress;
+            _writeCounters = writeCounters;
         }
 
         /// <summary>The root address of the running host.</summary>
         public string BaseAddress { get; }
+
+        /// <summary>
+        /// The write counter recorded for the given request path.
+        /// </summary>
+        /// <remarks>
+        /// The counter is installed by a middleware that runs BEFORE the
+        /// authentication middleware, so it wraps the response body stream
+        /// for the whole request — including the write performed by the
+        /// challenge handler.
+        /// </remarks>
+        /// <param name="path">The request path to look up.</param>
+        public ResponseWriteCounter GetResponseWriteCounter(string path) =>
+            _writeCounters.TryGetValue(path, out var counter)
+                ? counter
+                : new ResponseWriteCounter(path);
 
         /// <summary>Boot the host on an ephemeral loopback port.</summary>
         public static async Task<JwtServer> StartAsync() =>
@@ -461,11 +806,42 @@ public static class JwtChallengeTests
 
             AssertNoProductionConfiguration(app.Configuration);
 
+            // ── The T-6 write-counting instrumentation ──────────────────────
+            // This middleware runs BEFORE the authentication middleware, so
+            // it wraps the response body stream for the entire request and
+            // counts every write — including the one performed by the
+            // challenge handler. The counter is keyed by request path.
+            var writeCounters = new ConcurrentDictionary<string, ResponseWriteCounter>();
+
+            app.Use(async (context, next) =>
+            {
+                string path = context.Request.Path.Value ?? string.Empty;
+
+                var counter = writeCounters.GetOrAdd(path, p => new ResponseWriteCounter(p));
+
+                context.Response.Body = new CountingWriteStream(context.Response.Body, counter);
+
+                await next(context);
+            });
+
             app.UseAuthentication();
             app.UseAuthorization();
 
             app.MapGet("/api/protected", () => "protected-endpoint-reached")
                .RequireAuthorization();
+            // ── The anonymous endpoint (T-1) ──────────────────────────
+            // An endpoint that permits anonymous access. A failed token on
+            // this route must NOT prevent it from serving its normal
+            // response: the request is authorized, so there is nothing to
+            // challenge.
+            app.MapGet("/api/public", () => "public-endpoint-reached");
+
+            // ── The role-restricted endpoint (T-4) ───────────────────
+            // An endpoint that requires the Admin role. A caller who
+            // authenticates successfully but holds a different role is
+            // denied by the authorization policy with 403.
+            app.MapGet("/api/admin-only", () => "admin-endpoint-reached")
+               .RequireAuthorization(policy => policy.RequireRole("Admin"));
 
             // The hub's route, so the query-token behaviour can be
             // observed on it. It is mapped after the authentication and
@@ -492,7 +868,7 @@ public static class JwtChallengeTests
 
             string bound = addresses.First();
 
-            return new JwtServer(app, bound.TrimEnd('/'));
+            return new JwtServer(app, bound.TrimEnd('/'), writeCounters);
         }
 
         /// <summary>Create an HTTP client bound to the running host.</summary>
@@ -509,6 +885,42 @@ public static class JwtChallengeTests
         /// <summary>Create a token that is currently valid.</summary>
         public string CreateValidToken() =>
             CreateToken(notBefore: DateTime.UtcNow.AddMinutes(-5), expires: DateTime.UtcNow.AddHours(1));
+
+        /// <summary>
+        /// Create a currently valid token that carries the given role.
+        /// </summary>
+        /// <param name="role">The role name to place in the role claim.</param>
+        public string CreateTokenWithRole(string role) =>
+            CreateTokenWithRoleAndClaims(role, Array.Empty<Claim>());
+
+        /// <summary>
+        /// Create a currently valid token that carries the given role and extra claims.
+        /// </summary>
+        private string CreateTokenWithRoleAndClaims(string role, IEnumerable<Claim> extraClaims)
+        {
+            var handler = new JwtSecurityTokenHandler();
+            var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(JwtKey));
+
+            var claims = new List<Claim>
+            {
+                new Claim(ClaimTypes.NameIdentifier, "jwt-challenge-regression-user"),
+                new Claim(ClaimTypes.Role, role)
+            };
+
+            claims.AddRange(extraClaims);
+
+            var descriptor = new SecurityTokenDescriptor
+            {
+                Subject = new ClaimsIdentity(claims),
+                Issuer = Issuer,
+                Audience = Audience,
+                Expires = DateTime.UtcNow.AddHours(1),
+                NotBefore = DateTime.UtcNow.AddMinutes(-1),
+                SigningCredentials = new SigningCredentials(key, SecurityAlgorithms.HmacSha256)
+            };
+
+            return handler.WriteToken(handler.CreateToken(descriptor));
+        }
 
         /// <summary>
         /// Create a structurally valid token whose signature does not match the

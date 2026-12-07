@@ -140,82 +140,31 @@ public static class JwtSetupExtensions
                     var path = context.HttpContext.Request.Path.Value;
                     var method = context.HttpContext.Request.Method;
 
-                    // ── The hub path writes its error exactly once ────────
+                    // ── The response is written exactly once ──────────────
                     //
-                    // On the hub path the response must be written ONCE.
-                    // Writing it here AND letting the challenge write it
-                    // again would start the response twice: the second
-                    // write is followed by the framework's attempt to
-                    // assign Response.StatusCode on a response that has
-                    // already started, which Kestrel rejects — the client
-                    // then observes a dropped connection instead of the
-                    // 401.
+                    // The 401 response must be written ONCE, by OnChallenge.
                     //
-                    // The error is therefore parked in HttpContext.Items
-                    // and written by OnChallenge, which performs the
-                    // single write for the whole request. Every other
-                    // path keeps its existing behaviour untouched.
-                    if (IsHubPath(path))
-                    {
-                        logger.LogWarning(
-                            "JWT token rejected on the hub path. Path={Path} Method={Method} ExceptionType={ExceptionType}",
-                            path, method, exceptionType);
-
-                        context.HttpContext.Items[DeferredAuthErrorKey] = DescribeFailure(context.Exception);
-                        context.NoResult();
-                        return Task.CompletedTask;
-                    }
-
-                    // SecurityTokenExpiredException — structurally valid but past expiry
-                    if (context.Exception is SecurityTokenExpiredException expired)
-                    {
-                        logger.LogWarning(
-                            "JWT token expired. Path={Path} Method={Method} ExpiredAt={ExpiredAt}",
-                            path, method, expired.Expires);
-
-                        WriteAuthErrorAsync(
-                            context,
-                            StatusCodes.Status401Unauthorized,
-                            "Session expired. Please log in again.",
-                            "TOKEN_EXPIRED").Wait();
-
-                        context.NoResult();
-                        return Task.CompletedTask;
-                    }
-
-                    // Malformed / tampered token (invalid base64, wrong segment count,
-                    // signature mismatch, unknown signing key)
-                    if (context.Exception is SecurityTokenSignatureKeyNotFoundException
-                        || context.Exception is SecurityTokenInvalidSignatureException
-                        || context.Exception is SecurityTokenInvalidSigningKeyException
-                        || context.Exception is SecurityTokenException
-                        || context.Exception is ArgumentException)
-                    {
-                        logger.LogWarning(
-                            "JWT token invalid. Path={Path} Method={Method} ExceptionType={ExceptionType}",
-                            path, method, exceptionType);
-
-                        WriteAuthErrorAsync(
-                            context,
-                            StatusCodes.Status401Unauthorized,
-                            "Invalid authentication token.",
-                            "INVALID_TOKEN").Wait();
-
-                        context.NoResult();
-                        return Task.CompletedTask;
-                    }
-
-                    // Catch-all for any unexpected auth exception
+                    // Writing the body HERE would start the response. The
+                    // challenge that follows would then try to assign
+                    // Response.StatusCode on a response that has already
+                    // started, which Kestrel rejects — the client then
+                    // observes a dropped connection instead of the 401.
+                    //
+                    // This applies to EVERY path, not just the hub path. The
+                    // failure detected during token validation is therefore
+                    // parked in HttpContext.Items and written by OnChallenge,
+                    // which performs the single write for the whole request.
+                    // The error code stays precise (TOKEN_EXPIRED vs
+                    // INVALID_TOKEN vs AUTH_FAILED) because DescribeFailure
+                    // classifies the exception itself.
+                    //
+                    // Nothing about the token, the exception or the request
+                    // is logged beyond its type, the path and the method.
                     logger.LogWarning(
-                        "JWT authentication failed. Path={Path} Method={Method} ExceptionType={ExceptionType}",
+                        "JWT token rejected. Path={Path} Method={Method} ExceptionType={ExceptionType}",
                         path, method, exceptionType);
 
-                    WriteAuthErrorAsync(
-                        context,
-                        StatusCodes.Status401Unauthorized,
-                        "Authentication failed.",
-                        "AUTH_FAILED").Wait();
-
+                    context.HttpContext.Items[DeferredAuthErrorKey] = DescribeFailure(context.Exception);
                     context.NoResult();
                     return Task.CompletedTask;
                 },
@@ -330,6 +279,36 @@ public static class JwtSetupExtensions
                         context,
                         "Invalid authentication token.",
                         "INVALID_TOKEN");
+                },
+
+                // ── OnForbidden ───────────────────────────────────────────────────
+                // Fires when authentication SUCCEEDED but the authorization
+                // policy denied the request (e.g. a non-Admin calling an
+                // Admin-only endpoint).
+                //
+                // The framework has already set the 403 status code by the time
+                // this event runs. This handler adds the JSON body, so the
+                // client receives a machine-readable error code instead of an
+                // empty 403.
+                //
+                // The role requirement is not weakened here: the policy has
+                // already been evaluated and denied the request. The status
+                // code stays 403, because the caller is authenticated — they
+                // simply lack the required role.
+                OnForbidden = context =>
+                {
+                    var logger = context.HttpContext.RequestServices
+                        .GetRequiredService<ILogger<JwtBearerEvents>>();
+
+                    logger.LogWarning(
+                        "Authorization denied. Path={Path} Method={Method}",
+                        context.HttpContext.Request.Path.Value,
+                        context.HttpContext.Request.Method);
+
+                    return WriteForbiddenErrorAsync(
+                        context,
+                        "Insufficient permissions.",
+                        "INSUFFICIENT_PERMISSIONS");
                 }
             };
             });
@@ -439,55 +418,48 @@ public static class JwtSetupExtensions
     }
 
     /// <summary>
-    /// Writes a JSON auth error response inside OnAuthenticationFailed and suppresses
-    /// further challenge processing by calling context.NoResult().
-    /// Includes Response.HasStarted guard to prevent double-write in edge cases.
-    /// </summary>
-    private static Task WriteAuthErrorAsync(
-        AuthenticationFailedContext context,
-        int statusCode,
-        string message,
-        string code)
-    {
-        if (context.Response.HasStarted)
-        {
-            return Task.CompletedTask;
-        }
-
-        context.Response.ContentType = "application/json; charset=utf-8";
-        context.Response.StatusCode = statusCode;
-
-        var payload = new Services.DTOs.AuthErrorResponse
-        {
-            Message = message,
-            Code = code
-        };
-
-        string json = JsonSerializer.Serialize(payload, new JsonSerializerOptions
-        {
-            PropertyNamingPolicy = JsonNamingPolicy.CamelCase
-        });
-
-        return context.Response.WriteAsync(json, default);
-    }
-
-    /// <summary>
     /// Writes a JSON auth error response inside OnChallenge and suppresses the default
     /// challenge response by calling context.HandleResponse().
     /// Includes Response.HasStarted guard to prevent double-write in edge cases.
     /// </summary>
-    private static Task WriteChallengeErrorAsync(
+    /// <remarks>
+    /// <para>
+    /// The <c>Response.HasStarted</c> branch is not merely a double-write
+    /// guard. It must also mark the challenge as handled, because the framework's
+    /// default challenge handler assigns <c>Response.StatusCode = 401</c> without
+    /// any <c>HasStarted</c> check of its own. Assigning the status code on a
+    /// response that has already started makes Kestrel throw
+    /// "StatusCode cannot be set because the response has already started.", which
+    /// aborts the connection and destroys the response body.
+    /// </para>
+    /// <para>
+    /// Marking the challenge handled in that branch is therefore what guarantees
+    /// that exactly one component owns the 401 response, no matter which
+    /// component wrote the body first.
+    /// </para>
+    /// </remarks>
+    private static async Task WriteChallengeErrorAsync(
         JwtBearerChallengeContext context,
         string message,
         string code)
     {
         if (context.Response.HasStarted)
         {
-            return Task.CompletedTask;
+            // The body was already written by whoever started the response.
+            // Do not write it again — and do not let the framework try to
+            // assign a status code on the started response either.
+            context.HandleResponse();
+            return;
         }
 
         context.Response.ContentType = "application/json; charset=utf-8";
         context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+
+        // The RFC 6750 challenge header. The framework would normally append it
+        // itself, but only when the default challenge handler runs — and the
+        // default handler is skipped here because the challenge is handled. So
+        // the header is set explicitly, keeping the 401 response RFC-compliant.
+        context.Response.Headers["WWW-Authenticate"] = "Bearer";
 
         var payload = new Services.DTOs.AuthErrorResponse
         {
@@ -500,8 +472,53 @@ public static class JwtSetupExtensions
             PropertyNamingPolicy = JsonNamingPolicy.CamelCase
         });
 
-        context.Response.WriteAsync(json, default).Wait();
+        await context.Response.WriteAsync(json, context.HttpContext.RequestAborted);
         context.HandleResponse();
-        return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// Writes a JSON forbidden response inside OnForbidden.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The framework sets the 403 status code itself and then raises this event;
+    /// the response has not started at that point, so the body can still be
+    /// written here. Without a body, a role-based authorization failure would
+    /// reach the client as an empty 403, which carries no machine-readable
+    /// error code.
+    /// </para>
+    /// <para>
+    /// The role requirement is NOT weakened or bypassed here. The framework has
+    /// already evaluated the policy and decided to forbid the request; this
+    /// handler only describes that decision. The status code stays 403 — it is
+    /// not rewritten to 401, because a forbidden request is not an
+    /// authentication failure: the caller IS authenticated, they simply lack
+    /// the required role.
+    /// </para>
+    /// </remarks>
+    private static async Task WriteForbiddenErrorAsync(
+        ForbiddenContext context,
+        string message,
+        string code)
+    {
+        if (context.Response.HasStarted)
+        {
+            return;
+        }
+
+        context.Response.ContentType = "application/json; charset=utf-8";
+
+        var payload = new Services.DTOs.AuthErrorResponse
+        {
+            Message = message,
+            Code = code
+        };
+
+        string json = JsonSerializer.Serialize(payload, new JsonSerializerOptions
+        {
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase
+        });
+
+        await context.Response.WriteAsync(json, context.HttpContext.RequestAborted);
     }
 }

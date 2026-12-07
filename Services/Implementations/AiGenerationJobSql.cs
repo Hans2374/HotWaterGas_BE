@@ -164,6 +164,23 @@ public static class AiGenerationJobSql
     /// conditional on the job still being <c>Processing</c>, so a job
     /// that was cancelled or deleted while the upstream call was in
     /// flight is never completed and never receives a deadline.
+    /// <para>
+    /// The <c>"CancelRequested" = false</c> predicate closes the
+    /// <b>last</b> race in the cancellation lifecycle. The worker
+    /// re-reads the job before it writes, and it discards the result
+    /// when the durable cancellation flag is already set — but that
+    /// re-read and the write are two separate statements, so a
+    /// cancellation that arrives between them would otherwise let a
+    /// <b>cancelled</b> job be written as <c>Completed</c>.
+    /// </para>
+    /// <para>
+    /// The predicate closes that window at the storage layer, where it
+    /// is atomic. A refused completion affects zero rows, and the
+    /// worker's existing "refused write" resolution then acknowledges
+    /// the cancellation instead — so the job still reaches its terminal
+    /// state, and it reaches it as <c>Cancelled</c> rather than as
+    /// <c>Completed</c>.
+    /// </para>
     /// </remarks>
     public const string Complete = """
         UPDATE "AiGenerationJobs"
@@ -174,7 +191,8 @@ public static class AiGenerationJobSql
             "UpdatedAt" = now(),
             "ExpiresAt" = now() + @p_retention
         WHERE "Id" = @p_id
-          AND "Status" = 'Processing';
+          AND "Status" = 'Processing'
+          AND "CancelRequested" = false;
         """;
 
     /// <summary>
@@ -184,6 +202,15 @@ public static class AiGenerationJobSql
     /// As with the completion, the deadline is written by the same
     /// statement that makes the job terminal, so a job can never be
     /// terminal without a deadline.
+    /// <para>
+    /// The <c>"CancelRequested" = false</c> predicate is the same
+    /// storage-layer race guard the completion carries. A failure that
+    /// races a cancellation must not overwrite the cancellation's
+    /// meaning: the job was cancelled, and it must be reported as
+    /// cancelled. A refused failure affects zero rows, and the
+    /// worker's refused-write resolution acknowledges the
+    /// cancellation instead.
+    /// </para>
     /// </remarks>
     public const string Fail = """
         UPDATE "AiGenerationJobs"
@@ -195,7 +222,8 @@ public static class AiGenerationJobSql
             "UpdatedAt" = now(),
             "ExpiresAt" = now() + @p_retention
         WHERE "Id" = @p_id
-          AND "Status" = 'Processing';
+          AND "Status" = 'Processing'
+          AND "CancelRequested" = false;
         """;
 
     /// <summary>
@@ -249,6 +277,15 @@ public static class AiGenerationJobSql
     /// not touch it. Writing <c>ExpiresAt</c> here would let the cleanup
     /// service delete an active job — which is exactly why the sweep's
     /// predicate also requires <c>NextAttemptAt IS NULL</c>.
+    /// <para>
+    /// The <c>"CancelRequested" = false</c> predicate is the same
+    /// storage-layer race guard the completion and the failure carry. A
+    /// retry that races a cancellation must not put the job back into
+    /// the claimable queue: the job was cancelled, and re-queueing it
+    /// would make a cancelled job start generating again. A refused
+    /// retry affects zero rows, and the worker's refused-write
+    /// resolution acknowledges the cancellation instead.
+    /// </para>
     /// </remarks>
     public const string ScheduleRetry = """
         UPDATE "AiGenerationJobs"
@@ -259,7 +296,60 @@ public static class AiGenerationJobSql
             "Stage" = @p_stage,
             "UpdatedAt" = now()
         WHERE "Id" = @p_id
-          AND "Status" = 'Processing';
+          AND "Status" = 'Processing'
+          AND "CancelRequested" = false;
+        """;
+
+    // ---------------------------------------------------------------------
+    // The permanent draft discard
+    // ---------------------------------------------------------------------
+
+    /// <summary>
+    /// The permanent discard of a job's persisted draft.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>What it clears.</b> Both <c>"Result"</c> (the generated
+    /// translation payload) and <c>"EditedDraft"</c> (the Admin's edited
+    /// text) are cleared. <b>Both are necessary.</b> The frontend restores
+    /// a <c>Completed</c> job on page load, and it derives the working
+    /// copy from the <c>EditedDraft</c> when one exists and from the
+    /// generated <c>Result</c> otherwise. Clearing only the draft would
+    /// therefore let the discarded translation reappear on the next
+    /// refresh.
+    /// </para>
+    /// <para>
+    /// <b>What it preserves.</b> The row itself, its identifier, its
+    /// owner, its status, its stage, its attempt count, its creation,
+    /// start, completion and retention timestamps, its error code and
+    /// message, and its <c>ReplacementJobId</c> link are all left
+    /// untouched. The historical job record stays readable and stays
+    /// linked to its successor. Only the <i>content</i> is discarded.
+    /// </para>
+    /// <para>
+    /// <b>Its eligibility predicate.</b> The job must belong to the
+    /// calling owner and must be <c>Completed</c> — the same eligibility
+    /// rule the draft save uses, so a job that cannot accept a draft
+    /// cannot have one discarded either. An active job is never touched:
+    /// its <c>Result</c> is written by the completion transition, and a
+    /// discard racing a completion must not remove the result the worker
+    /// just wrote. The predicate is re-asserted here, at the storage
+    /// layer, so a concurrent state change makes the statement affect
+    /// zero rows and the row survives.
+    /// </para>
+    /// <para>
+    /// <b>Its idempotency.</b> A repeated discard is a no-op: the second
+    /// call clears an already-empty pair of columns and still succeeds.
+    /// </para>
+    /// </remarks>
+    public const string DiscardDraft = """
+        UPDATE "AiGenerationJobs"
+        SET "Result" = NULL,
+            "EditedDraft" = NULL,
+            "UpdatedAt" = now()
+        WHERE "Id" = @p_id
+          AND "UserId" = @p_owner
+          AND "Status" = 'Completed';
         """;
 
     // ---------------------------------------------------------------------

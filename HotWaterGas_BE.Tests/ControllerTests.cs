@@ -2,6 +2,7 @@ using System.Reflection;
 using HotWaterGas_BE.Controllers;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.ModelBinding;
 using Microsoft.AspNetCore.Mvc.Routing;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -67,6 +68,7 @@ public static class ControllerTests
         RegisterActiveJobs();
         RegisterGetJob();
         RegisterSaveDraft();
+        RegisterDiscardDraft();
         RegisterCancel();
         RegisterRetry();
         RegisterOwnership();
@@ -94,7 +96,7 @@ public static class ControllerTests
             Assert.Equal("Admin", authorize!.Roles, "the required role");
         });
 
-        TestRunner.Test(Suite, "All six routes exist with the specified methods and templates", () =>
+        TestRunner.Test(Suite, "All seven routes exist with the specified methods and templates", () =>
         {
             var routes = CollectRoutes();
 
@@ -104,12 +106,13 @@ public static class ControllerTests
                 ("GET", "active"),
                 ("GET", "{id:guid}"),
                 ("PUT", "{id:guid}/draft"),
+                ("DELETE", "{id:guid}/draft"),
                 ("POST", "{id:guid}/cancel"),
                 ("POST", "{id:guid}/retry"),
             };
 
             Assert.Equal(expected.Length, routes.Count,
-                "exactly six routes, found: " + string.Join(", ", routes.Select(r => $"{r.Method} {r.Template}")));
+                "exactly seven routes, found: " + string.Join(", ", routes.Select(r => $"{r.Method} {r.Template}")));
 
             foreach (var (method, template) in expected)
             {
@@ -126,7 +129,7 @@ public static class ControllerTests
                 .Where(m => m.GetCustomAttributes<HttpMethodAttribute>().Any())
                 .ToList();
 
-            Assert.Equal(6, actions.Count, "six action methods");
+            Assert.Equal(7, actions.Count, "seven action methods");
 
             foreach (var action in actions)
             {
@@ -766,6 +769,202 @@ public static class ControllerTests
             Assert.Equal(OwnerId, service.OwnerIds[0], "the owner predicate is applied");
             Assert.Equal(original.Id, service.JobIds[0], "the job id was forwarded");
         });
+
+        TestRunner.Test(Suite, "Retry forwards the supplied Steam identity to the service", async () =>
+        {
+            var service = new FakeAiGenerationJobService();
+            var controller = CreateController(service);
+
+            var original = FakeAiGenerationJobService.NewJob(OwnerId, AiGenerationJobStatuses.Failed);
+            service.JobToRetry = FakeAiGenerationJobService.NewJob(OwnerId);
+
+            var request = new AdminAiRetryGenerationJobRequest
+            {
+                SteamAppId = 730,
+                ProductName = "Nebula Drift",
+            };
+
+            await controller.RetryJob(original.Id, request);
+
+            Assert.Equal(1, service.RetryRequests.Count, "the retry request is forwarded exactly once");
+
+            var forwarded = Assert.NotNull(service.RetryRequests[0], "the identity is forwarded");
+            Assert.Equal(730, forwarded!.SteamAppId, "the Steam App ID is forwarded");
+            Assert.Equal("Nebula Drift", forwarded.ProductName, "the product name is forwarded");
+        });
+
+        TestRunner.Test(Suite, "Retry forwards an absent identity as no identity at all", async () =>
+        {
+            var service = new FakeAiGenerationJobService();
+            var controller = CreateController(service);
+
+            var original = FakeAiGenerationJobService.NewJob(OwnerId, AiGenerationJobStatuses.Failed);
+            service.JobToRetry = FakeAiGenerationJobService.NewJob(OwnerId);
+
+            await controller.RetryJob(original.Id);
+
+            Assert.Equal(1, service.RetryRequests.Count, "the retry request is forwarded exactly once");
+
+            // A body-less request arrives at the controller as no request
+            // at all, and it is forwarded that way. The service reads a
+            // null request as "no identity was supplied", which is the
+            // legacy contract.
+            Assert.Null(service.RetryRequests[0],
+                "a body-less request carries no identity at all");
+        });
+
+        TestRunner.Test(Suite, "Retry forwards a partial identity to the service unchanged", async () =>
+        {
+            // The controller does NOT validate the identity itself. It
+            // forwards what it received, and the service applies the
+            // atomic contract. Keeping the decision in one place is what
+            // guarantees the two sides can never disagree.
+            var service = new FakeAiGenerationJobService();
+            var controller = CreateController(service);
+
+            var original = FakeAiGenerationJobService.NewJob(OwnerId, AiGenerationJobStatuses.Failed);
+            service.JobToRetry = FakeAiGenerationJobService.NewJob(OwnerId);
+
+            await controller.RetryJob(original.Id, new AdminAiRetryGenerationJobRequest
+            {
+                SteamAppId = null,
+                ProductName = "Nebula Drift",
+            });
+
+            var forwarded = Assert.NotNull(service.RetryRequests[0], "the partial identity is forwarded");
+
+            Assert.Null(forwarded!.SteamAppId, "the missing Steam App ID is forwarded as absent");
+            Assert.Equal("Nebula Drift", forwarded.ProductName, "the supplied product name is forwarded");
+        });
+
+        TestRunner.Test(Suite, "The retry endpoint's body parameter is optional and empty-body-tolerant", () =>
+        {
+            // The endpoint accepts a body-less POST. The per-parameter
+            // EmptyBodyBehavior.Allow is what makes that possible under
+            // [ApiController], whose default is EmptyBodyBehavior.Disallow.
+            // This test pins the attribute so a future refactor cannot
+            // silently remove it and break every body-less legacy client.
+            var method = typeof(AdminAiGenerationJobsController)
+                .GetMethod(nameof(AdminAiGenerationJobsController.RetryJob))!;
+
+            var parameter = method.GetParameters()
+                .First(p => p.ParameterType == typeof(AdminAiRetryGenerationJobRequest));
+
+            Assert.True(parameter.IsOptional, "the body parameter is optional");
+
+            var fromBody = parameter.GetCustomAttributes(
+                typeof(FromBodyAttribute), true)
+                .Cast<FromBodyAttribute>()
+                .SingleOrDefault();
+
+            Assert.NotNull(fromBody, "the body parameter is bound from the body");
+
+            Assert.Equal(
+                EmptyBodyBehavior.Allow,
+                fromBody!.EmptyBodyBehavior,
+                "an empty body is tolerated, so a body-less legacy request still reaches the controller");
+        });
+    }
+
+    // ── Discard draft ────────────────────────────────────────────────────
+
+    private static void RegisterDiscardDraft()
+    {
+        TestRunner.Test(Suite, "Discard draft returns 200 with the job after the content was cleared", async () =>
+        {
+            var service = new FakeAiGenerationJobService();
+            var controller = CreateController(service);
+
+            var job = FakeAiGenerationJobService.NewJob(OwnerId, AiGenerationJobStatuses.Completed);
+            job.EditedDraft = "Bản nháp đã sửa.";
+            service.JobToDiscardDraft = job;
+
+            var result = await controller.DiscardDraft(job.Id);
+
+            var ok = Assert.NotNull(result as OkObjectResult, "a 200 result");
+            var body = Assert.NotNull(ok.Value as AiGenerationJobResponse, "the job DTO");
+
+            Assert.Equal(job.Id, body.Id, "the job id is unchanged");
+            Assert.Equal(AiGenerationJobStatuses.Completed, body.Status, "the status is unchanged");
+            Assert.Equal(1, service.Discards.Count, "the discard was forwarded");
+            Assert.Equal(job.Id, service.Discards[0], "the job id was forwarded");
+        });
+
+        TestRunner.Test(Suite, "Discard draft returns 404 when the job is absent or not owned", async () =>
+        {
+            var service = new FakeAiGenerationJobService();
+            var controller = CreateController(service);
+
+            service.JobToDiscardDraft = null;
+            service.JobToGet = null;
+
+            var result = await controller.DiscardDraft(Guid.NewGuid());
+
+            var notFound = Assert.NotNull(result as NotFoundObjectResult, "a 404 result");
+            Assert.Equal(404, notFound.StatusCode, "the status code");
+        });
+
+        TestRunner.Test(Suite, "Discard draft returns 409 when the job is not eligible", async () =>
+        {
+            var service = new FakeAiGenerationJobService();
+            var controller = CreateController(service);
+
+            var job = FakeAiGenerationJobService.NewJob(OwnerId, AiGenerationJobStatuses.Failed);
+            service.JobToDiscardDraft = null;
+            service.JobToGet = job;
+
+            var result = await controller.DiscardDraft(job.Id);
+
+            var conflict = Assert.NotNull(result as ConflictObjectResult, "a 409 result");
+            Assert.Equal(409, conflict.StatusCode, "the status code");
+        });
+
+        TestRunner.Test(Suite, "Discard draft is owner-scoped", async () =>
+        {
+            var service = new FakeAiGenerationJobService();
+            var controller = CreateController(service);
+
+            var job = FakeAiGenerationJobService.NewJob(OwnerId, AiGenerationJobStatuses.Completed);
+            service.JobToDiscardDraft = job;
+
+            await controller.DiscardDraft(job.Id);
+
+            Assert.Equal(OwnerId, service.OwnerIds[0], "the owner predicate is applied");
+            Assert.Equal(job.Id, service.JobIds[0], "the job id was forwarded");
+        });
+
+        TestRunner.Test(Suite, "Discard draft stays available when job processing is disabled", async () =>
+        {
+            var service = new FakeAiGenerationJobService();
+            var controller = CreateController(service, new AiGenerationJobOptions
+            {
+                Enabled = false,
+            });
+
+            var job = FakeAiGenerationJobService.NewJob(OwnerId, AiGenerationJobStatuses.Completed);
+            service.JobToDiscardDraft = job;
+
+            var result = await controller.DiscardDraft(job.Id);
+
+            var ok = Assert.NotNull(result as OkObjectResult, "a 200 result");
+            Assert.NotNull(ok, "an existing draft can always be discarded");
+        });
+
+        TestRunner.Test(Suite, "A repeated discard is safe", async () =>
+        {
+            var service = new FakeAiGenerationJobService();
+            var controller = CreateController(service);
+
+            var job = FakeAiGenerationJobService.NewJob(OwnerId, AiGenerationJobStatuses.Completed);
+            service.JobToDiscardDraft = job;
+
+            var first = await controller.DiscardDraft(job.Id);
+            var second = await controller.DiscardDraft(job.Id);
+
+            Assert.NotNull(first as OkObjectResult, "the first discard succeeds");
+            Assert.NotNull(second as OkObjectResult, "the second discard also succeeds");
+            Assert.Equal(2, service.Discards.Count, "both requests were forwarded");
+        });
     }
 
     // ── Ownership ────────────────────────────────────────────────────────
@@ -780,6 +979,7 @@ public static class ControllerTests
             var job = FakeAiGenerationJobService.NewJob(OtherOwnerId);
             service.JobToGet = job;
             service.JobToSaveDraft = job;
+            service.JobToDiscardDraft = job;
             service.CancellationToReturn = (job, true);
             service.JobToRetry = job;
 
@@ -794,10 +994,11 @@ public static class ControllerTests
             {
                 EditedDraft = "Bản nháp.",
             });
+            await controller.DiscardDraft(job.Id);
             await controller.CancelJob(job.Id);
             await controller.RetryJob(job.Id);
 
-            Assert.Equal(6, service.OwnerIds.Count, "every operation was owner-scoped");
+            Assert.Equal(7, service.OwnerIds.Count, "every operation was owner-scoped");
             Assert.True(
                 service.OwnerIds.All(o => o == OtherOwnerId),
                 "every operation carried the authenticated owner id");

@@ -111,6 +111,51 @@ public interface IAiGenerationJobService
         CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Permanently discards the persisted draft on a job the owner holds.
+    /// </summary>
+    /// <param name="ownerId">The owning Admin's identifier.</param>
+    /// <param name="jobId">The job's identifier.</param>
+    /// <param name="cancellationToken">The request cancellation token.</param>
+    /// <returns>
+    /// The job after the discard, or <c>null</c> when the job does not
+    /// exist, is not owned by the given owner, or is not eligible for a
+    /// draft discard.
+    /// </returns>
+    /// <remarks>
+    /// <para>
+    /// <b>The job record is preserved.</b> The row, its identifier, its
+    /// owner, its status, its timestamps and its <c>ReplacementJobId</c>
+    /// link all survive. The job is never deleted and its status is never
+    /// changed — a discarded job is still a <c>Completed</c> job in the
+    /// Admin's history.
+    /// </para>
+    /// <para>
+    /// <b>Both content columns are cleared.</b> The generated
+    /// <c>Result</c> and the Admin's <c>EditedDraft</c> are cleared
+    /// together. The frontend restores the most recent <c>Completed</c>
+    /// job on page load and derives its working copy from the draft when
+    /// one exists and from the generated result otherwise, so clearing
+    /// only the draft would let the discarded translation reappear on the
+    /// next refresh.
+    /// </para>
+    /// <para>
+    /// <b>The same eligibility rule as the draft save.</b> Only a
+    /// <c>Completed</c> job may have its draft discarded, and the owner
+    /// predicate is part of the statement — a job belonging to another
+    /// Admin is never touched and is reported as "not found" rather than
+    /// "forbidden".
+    /// </para>
+    /// <para>
+    /// <b>The operation is idempotent.</b> Discarding an already-discarded
+    /// job succeeds and changes nothing.
+    /// </para>
+    /// </remarks>
+    Task<AiGenerationJobs?> DiscardDraftAsync(
+        Guid ownerId,
+        Guid jobId,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Requests cancellation of a job.
     /// </summary>
     /// <param name="ownerId">The owning Admin's identifier.</param>
@@ -126,6 +171,23 @@ public interface IAiGenerationJobService
     /// still holds the slot until the outstanding upstream request has
     /// genuinely returned.
     /// </returns>
+    /// <remarks>
+    /// <para>
+    /// <b>The operation is idempotent.</b> A repeated request against a
+    /// job that is already <c>Cancelled</c> succeeds and reports
+    /// <c>AlreadyCancelled = true</c>, exactly as the first request did.
+    /// The caller's intent — "this job must not generate" — is already
+    /// satisfied, so a repeated cancellation is never reported as a
+    /// conflict.
+    /// </para>
+    /// <para>
+    /// A repeated request against a still-<c>Processing</c> job writes
+    /// the same durable flag and changes nothing, and still reports
+    /// <c>AlreadyCancelled = false</c> — because the upstream request is
+    /// still in flight, so the cancellation is still only
+    /// <i>requested</i>.
+    /// </para>
+    /// </remarks>
     /// <exception cref="Services.Implementations.ApiException">
     /// The job does not exist, is not owned by the given owner, or is
     /// already terminal in a state that cannot be cancelled. Thrown with
@@ -142,6 +204,11 @@ public interface IAiGenerationJobService
     /// </summary>
     /// <param name="ownerId">The owning Admin's identifier.</param>
     /// <param name="jobId">The terminal job to replace.</param>
+    /// <param name="request">
+    /// The optional Steam identity the replacement job is generated for.
+    /// <c>null</c> means the legacy request: no identity was supplied, so
+    /// the replaced job's own identity is preserved.
+    /// </param>
     /// <param name="cancellationToken">The request cancellation token.</param>
     /// <returns>The newly created job.</returns>
     /// <remarks>
@@ -155,8 +222,36 @@ public interface IAiGenerationJobService
     /// <c>ReplacementJobId</c> pointing at the job it replaces.
     /// </para>
     /// <para>
-    /// The operation type, the Steam App ID, the product id and the
-    /// product name are copied from the job being replaced.
+    /// The operation type and the product id are copied from the job being
+    /// replaced.
+    /// </para>
+    /// <para>
+    /// <b>The Steam identity is one atomic pair.</b> The App ID and the
+    /// product name are supplied together or not at all:
+    /// </para>
+    /// <list type="bullet">
+    /// <item><description>
+    /// Neither field supplied — the legacy request — preserves the
+    /// replaced job's own App ID and product name.
+    /// </description></item>
+    /// <item><description>
+    /// Both fields supplied and valid — the replacement job is generated
+    /// for that pair.
+    /// </description></item>
+    /// <item><description>
+    /// The App ID supplied without a valid name, or the name supplied
+    /// without an App ID — <b>rejected</b>. A partial pair never silently
+    /// reuses the replaced job's identity.
+    /// </description></item>
+    /// <item><description>
+    /// An out-of-range App ID, or a name longer than the maximum — <b>rejected</b>.
+    /// </description></item>
+    /// </list>
+    /// <para>
+    /// <b>The validation happens before anything is persisted.</b> A
+    /// rejected request creates no row, does not touch the replaced job,
+    /// does not alter its <c>ReplacementJobId</c> and does not consume the
+    /// Admin's one-active-job slot.
     /// </para>
     /// <para>
     /// Only a <b>terminal</b> job may be retried. A job that is still
@@ -166,11 +261,13 @@ public interface IAiGenerationJobService
     /// </remarks>
     /// <exception cref="Services.Implementations.ApiException">
     /// The job does not exist, is not owned by the given owner, or is not
-    /// in a terminal state. Thrown with HTTP 404 or HTTP 409.
+    /// in a terminal state. Thrown with HTTP 404 or HTTP 409. The
+    /// supplied identity is incomplete or invalid — thrown with HTTP 400.
     /// </exception>
     Task<AiGenerationJobs> RetryJobAsync(
         Guid ownerId,
         Guid jobId,
+        AdminAiRetryGenerationJobRequest? request = null,
         CancellationToken cancellationToken = default);
 
     /// <summary>

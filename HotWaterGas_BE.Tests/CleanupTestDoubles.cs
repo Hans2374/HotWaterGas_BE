@@ -223,8 +223,13 @@ public sealed class RecordingJobService : IAiGenerationJobService
         Guid ownerId, Guid jobId, string editedDraft, CancellationToken cancellationToken = default) =>
         throw new NotSupportedException("The sweep never saves a draft.");
 
-    public Task<AiGenerationJobs> RetryJobAsync(
+    public Task<AiGenerationJobs?> DiscardDraftAsync(
         Guid ownerId, Guid jobId, CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException("The sweep never discards a draft.");
+
+    public Task<AiGenerationJobs> RetryJobAsync(
+        Guid ownerId, Guid jobId, AdminAiRetryGenerationJobRequest? request = null,
+        CancellationToken cancellationToken = default) =>
         throw new NotSupportedException("The sweep never retries a job.");
 
     public Task<bool> UpdateProgressAsync(
