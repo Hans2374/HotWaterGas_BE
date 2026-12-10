@@ -59,6 +59,47 @@ public class CurrentUserService : ICurrentUserService
 
     private static Guid? ExtractUserId(ClaimsPrincipal principal)
     {
+        return ResolveUserId(principal);
+    }
+
+    /// <summary>
+    /// Resolves a user id from an authenticated principal.
+    /// </summary>
+    /// <param name="principal">The authenticated principal.</param>
+    /// <returns>The user id, or <c>null</c> when the principal carries no
+    /// resolvable id claim.</returns>
+    /// <remarks>
+    /// <para>
+    /// This is the repository's <b>single</b> claim-resolution convention.
+    /// It is public so that the components that read an identity outside
+    /// an HTTP request — the SignalR hub, which resolves its group from
+    /// <c>Context.User</c> — resolve the id exactly the way this service
+    /// does, rather than growing a second, subtly different order.
+    /// </para>
+    /// <para>
+    /// Resolution order (stops at the first non-null value):
+    /// </para>
+    /// <list type="number">
+    ///   <item><description>
+    ///   <see cref="ClaimTypes.NameIdentifier"/> — the standard
+    ///   <c>nameidentifier</c> URI; used by new tokens.
+    ///   </description></item>
+    ///   <item><description>
+    ///   <c>"UserId"</c> — the legacy literal from older token versions.
+    ///   </description></item>
+    ///   <item><description>
+    ///   <c>"sub"</c> — the plain <c>sub</c> string used by some JWT
+    ///   libraries.
+    ///   </description></item>
+    /// </list>
+    /// </remarks>
+    public static Guid? ResolveUserId(ClaimsPrincipal? principal)
+    {
+        if (principal is null)
+        {
+            return null;
+        }
+
         // Priority 1: standard NameIdentifier claim
         // JwtSecurityTokenHandler serialises ClaimTypes.NameIdentifier to this URI
         var value = principal.FindFirstValue(ClaimTypes.NameIdentifier);

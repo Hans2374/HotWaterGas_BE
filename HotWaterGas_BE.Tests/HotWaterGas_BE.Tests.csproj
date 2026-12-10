@@ -1,0 +1,78 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>HotWaterGas_BE.Tests</RootNamespace>
+    <AssemblyName>HotWaterGas_BE.Tests</AssemblyName>
+
+    <!-- This is a self-hosted test runner, not a VSTest project. It has no
+         PackageReference entries, so `dotnet test` cannot discover it; run
+         it with `dotnet run`. See README.md in this folder. -->
+    <IsTestProject>false</IsTestProject>
+    <IsPackable>false</IsPackable>
+
+    <!-- Treat the test project as a first-class citizen of the solution
+         build, but never publish it. -->
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <!-- The controller under test lives in the web project, so the ASP.NET
+       Core shared framework is required. A FrameworkReference is not a
+       NuGet package, so this project still has zero PackageReference
+       entries. -->
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Services\Services.csproj" />
+    <ProjectReference Include="..\Repos\Repos.csproj" />
+    <ProjectReference Include="..\HotWaterGas_BE\HotWaterGas_BE.csproj" />
+  </ItemGroup>
+
+  <!-- ── Test isolation ──────────────────────────────────────────────────────
+       The web project uses Microsoft.NET.Sdk.Web, whose SDK props implicitly
+       mark appsettings*.json as Content with CopyToOutputDirectory=PreserveNewest.
+       Since .NET SDK 17.0 those content items copy TRANSITIVELY through a
+       ProjectReference, so the web project's appsettings*.json files would
+       otherwise land in this project's output directory.
+
+       Those files carry live operational configuration: database connection
+       strings, Cloudinary credentials, and the real JWT signing key. The test
+       suite must never have them on disk, and the test host must never read
+       them.
+
+       This target excludes EVERY file whose name begins with "appsettings",
+       which covers appsettings.json, appsettings.Production.json, and any
+       future environment-specific file such as appsettings.Staging.json.
+       MSBuild's %(Filename) metadata drops the extension, which is why
+       appsettings.Production.json is matched as "appsettings.Production".
+
+       Nothing else is touched. Required application assemblies, dependency
+       manifests (deps.json), runtime configuration files (runtimeconfig.json),
+       and apphost executables are all copied through different mechanisms and
+       remain unaffected. Only the appsettings* content files are pruned.
+
+       The comparison is case-insensitive, so Appsettings.json is excluded too.
+       MSBuild property functions cannot take a [System.StringComparison]
+       argument (error MSB4186), so the filename is lower-cased first and
+       compared with StartsWith.
+
+       Note: ExcludeAssets="content" on the ProjectReference does NOT work
+       here — it filters NuGet assets, not transitive Content items. -->
+  <Target Name="_RemoveProductionConfigFromTestOutput"
+          BeforeTargets="_CopyOutOfDateSourceItemsToOutputDirectory">
+    <ItemGroup>
+      <_SourceItemsToCopyToOutputDirectoryAlways
+        Remove="@(_SourceItemsToCopyToOutputDirectoryAlways)"
+        Condition="$([System.String]::Copy('%(Filename)').ToLowerInvariant().StartsWith('appsettings'))" />
+      <_SourceItemsToCopyToOutputDirectory
+        Remove="@(_SourceItemsToCopyToOutputDirectory)"
+        Condition="$([System.String]::Copy('%(Filename)').ToLowerInvariant().StartsWith('appsettings'))" />
+    </ItemGroup>
+  </Target>
+
+</Project>

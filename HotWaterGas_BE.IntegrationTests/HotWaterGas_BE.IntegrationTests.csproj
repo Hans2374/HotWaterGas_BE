@@ -1,0 +1,38 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>HotWaterGas_BE.IntegrationTests</RootNamespace>
+    <AssemblyName>HotWaterGas_BE.IntegrationTests</AssemblyName>
+
+    <!-- This is a self-hosted test runner, not a VSTest project. It has no
+         PackageReference entries of its own, so `dotnet test` cannot discover
+         it; run it with `dotnet run`. -->
+    <IsTestProject>false</IsTestProject>
+    <IsPackable>false</IsPackable>
+
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <!-- The job service lives in Services and the DbContext in Repos. Both
+       already carry Microsoft.EntityFrameworkCore and
+       Npgsql.EntityFrameworkCore.PostgreSQL at 8.0.8 as production
+       dependencies, and both flow transitively to this project — so the
+       suite needs NO new package. See the "no new package" note in
+       Program.cs. -->
+  <ItemGroup>
+    <ProjectReference Include="..\Services\Services.csproj" />
+    <ProjectReference Include="..\Repos\Repos.csproj" />
+  </ItemGroup>
+
+  <!-- The offline harness's runner and its assertions are reused verbatim
+       rather than reimplemented, so the two suites report identically and
+       there is exactly one runner in the repository. -->
+  <ItemGroup>
+    <Compile Include="..\HotWaterGas_BE.Tests\TestRunner.cs" Link="TestRunner.cs" />
+  </ItemGroup>
+
+</Project>

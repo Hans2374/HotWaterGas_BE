@@ -41,6 +41,114 @@ namespace Repos.Migrations
                     b.ToTable("DataProtectionKeys");
                 });
 
+            modelBuilder.Entity("Repos.Models.AiGenerationJobs", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("AttemptCount")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(0);
+
+                    b.Property<bool>("CancelRequested")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("boolean")
+                        .HasDefaultValue(false);
+
+                    b.Property<DateTime?>("CompletedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("timestamp with time zone")
+                        .HasDefaultValueSql("NOW()");
+
+                    b.Property<string>("EditedDraft")
+                        .HasColumnType("text");
+
+                    b.Property<string>("ErrorCode")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<string>("ErrorMessage")
+                        .HasMaxLength(1024)
+                        .HasColumnType("character varying(1024)");
+
+                    b.Property<DateTime?>("ExpiresAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime?>("NextAttemptAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("OperationType")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<Guid?>("ProductId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("ProductName")
+                        .IsRequired()
+                        .HasMaxLength(200)
+                        .HasColumnType("character varying(200)");
+
+                    b.Property<string>("ProgressMessage")
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)");
+
+                    b.Property<Guid?>("ReplacementJobId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Result")
+                        .HasColumnType("jsonb");
+
+                    b.Property<string>("Stage")
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<DateTime?>("StartedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<int>("SteamAppId")
+                        .HasColumnType("integer");
+
+                    b.Property<DateTime>("UpdatedAt")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("timestamp with time zone")
+                        .HasDefaultValueSql("NOW()");
+
+                    b.Property<Guid>("UserId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ProductId");
+
+                    b.HasIndex("ReplacementJobId");
+
+                    b.HasIndex(new[] { "UserId" }, "IX_AiGenerationJobs_ActiveUserId")
+                        .IsUnique()
+                        .HasFilter("\"Status\" IN ('Queued','Processing')");
+
+                    b.HasIndex(new[] { "ExpiresAt" }, "IX_AiGenerationJobs_ExpiresAt");
+
+                    b.HasIndex(new[] { "NextAttemptAt" }, "IX_AiGenerationJobs_NextAttemptAt");
+
+                    b.HasIndex(new[] { "Status", "CreatedAt", "Id" }, "IX_AiGenerationJobs_Queue");
+
+                    b.HasIndex(new[] { "UserId", "CreatedAt" }, "IX_AiGenerationJobs_UserId_CreatedAt")
+                        .IsDescending(false, true);
+
+                    b.ToTable("AiGenerationJobs", (string)null);
+                });
+
             modelBuilder.Entity("Repos.Models.CartItems", b =>
                 {
                     b.Property<Guid>("Id")
@@ -955,6 +1063,31 @@ namespace Repos.Migrations
                     b.ToTable("Wishlists");
                 });
 
+            modelBuilder.Entity("Repos.Models.AiGenerationJobs", b =>
+                {
+                    b.HasOne("Repos.Models.Products", "Product")
+                        .WithMany()
+                        .HasForeignKey("ProductId")
+                        .OnDelete(DeleteBehavior.SetNull);
+
+                    b.HasOne("Repos.Models.AiGenerationJobs", "ReplacementJob")
+                        .WithMany("ReplacementJobs")
+                        .HasForeignKey("ReplacementJobId")
+                        .OnDelete(DeleteBehavior.SetNull);
+
+                    b.HasOne("Repos.Models.Users", "User")
+                        .WithMany("AiGenerationJobs")
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Product");
+
+                    b.Navigation("ReplacementJob");
+
+                    b.Navigation("User");
+                });
+
             modelBuilder.Entity("Repos.Models.CartItems", b =>
                 {
                     b.HasOne("Repos.Models.Carts", "Cart")
@@ -1236,6 +1369,11 @@ namespace Repos.Migrations
                     b.Navigation("User");
                 });
 
+            modelBuilder.Entity("Repos.Models.AiGenerationJobs", b =>
+                {
+                    b.Navigation("ReplacementJobs");
+                });
+
             modelBuilder.Entity("Repos.Models.Carts", b =>
                 {
                     b.Navigation("CartItems");
@@ -1293,6 +1431,8 @@ namespace Repos.Migrations
 
             modelBuilder.Entity("Repos.Models.Users", b =>
                 {
+                    b.Navigation("AiGenerationJobs");
+
                     b.Navigation("Carts");
 
                     b.Navigation("EmailVerifications");

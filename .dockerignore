@@ -47,7 +47,7 @@ LICENSE
 .env
 .env.*
 !.env.example
-!.env.production
+!.env.production.template
 
 # appsettings files with secrets
 appsettings.json
