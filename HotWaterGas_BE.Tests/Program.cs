@@ -49,6 +49,7 @@ public static class Program
         AiDraftProductNameTests.Register();
         AiGenerationJobSchemaCheckTests.Register();
         HealthCheckEndpointTests.Register();
+        DeveloperPublisherMultiValueTests.Register();
 
         return await TestRunner.RunAsync();
     }

@@ -289,11 +289,17 @@ public class AdminDeveloperService : IAdminDeveloperService
     {
         if (developerIds.Count == 0) return new Dictionary<Guid, int>();
 
-        var results = await _dbContext.Products
+        var results = await _dbContext.ProductDevelopers
             .AsNoTracking()
-            .Where(p => p.DeveloperId.HasValue && developerIds.Contains(p.DeveloperId.Value))
-            .GroupBy(p => p.DeveloperId!.Value)
-            .Select(g => new { DeveloperId = g.Key, Count = g.Count() })
+            .Where(pd => developerIds.Contains(pd.DeveloperId))
+            .GroupBy(pd => pd.DeveloperId)
+            .Select(g => new
+            {
+                DeveloperId = g.Key,
+                // Distinct so a product is counted once per developer even if
+                // the junction table ever holds more than one row per pair.
+                Count = g.Select(pd => pd.ProductId).Distinct().Count()
+            })
             .ToListAsync(cancellationToken);
 
         return results.ToDictionary(r => r.DeveloperId, r => r.Count);
@@ -301,8 +307,8 @@ public class AdminDeveloperService : IAdminDeveloperService
 
     private async Task<int> CountProductsForDeveloperAsync(Guid developerId, CancellationToken cancellationToken)
     {
-        return await _dbContext.Products
+        return await _dbContext.ProductDevelopers
             .AsNoTracking()
-            .CountAsync(p => p.DeveloperId == developerId, cancellationToken);
+            .CountAsync(pd => pd.DeveloperId == developerId, cancellationToken);
     }
 }

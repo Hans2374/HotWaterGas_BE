@@ -528,6 +528,21 @@ namespace Repos.Migrations
                     b.ToTable("ProductCategories");
                 });
 
+            modelBuilder.Entity("Repos.Models.ProductDevelopers", b =>
+                {
+                    b.Property<Guid>("ProductId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("DeveloperId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("ProductId", "DeveloperId");
+
+                    b.HasIndex("DeveloperId");
+
+                    b.ToTable("ProductDevelopers");
+                });
+
             modelBuilder.Entity("Repos.Models.ProductImages", b =>
                 {
                     b.Property<Guid>("Id")
@@ -576,6 +591,21 @@ namespace Repos.Migrations
                     b.HasKey("ProductId");
 
                     b.ToTable("ProductMetadatas");
+                });
+
+            modelBuilder.Entity("Repos.Models.ProductPublishers", b =>
+                {
+                    b.Property<Guid>("ProductId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("PublisherId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("ProductId", "PublisherId");
+
+                    b.HasIndex("PublisherId");
+
+                    b.ToTable("ProductPublishers");
                 });
 
             modelBuilder.Entity("Repos.Models.ProductSystemRequirements", b =>
@@ -1202,6 +1232,25 @@ namespace Repos.Migrations
                     b.Navigation("Product");
                 });
 
+            modelBuilder.Entity("Repos.Models.ProductDevelopers", b =>
+                {
+                    b.HasOne("Repos.Models.Developers", "Developer")
+                        .WithMany()
+                        .HasForeignKey("DeveloperId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.HasOne("Repos.Models.Products", "Product")
+                        .WithMany()
+                        .HasForeignKey("ProductId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Developer");
+
+                    b.Navigation("Product");
+                });
+
             modelBuilder.Entity("Repos.Models.ProductImages", b =>
                 {
                     b.HasOne("Repos.Models.Products", "Product")
@@ -1222,6 +1271,25 @@ namespace Repos.Migrations
                         .IsRequired();
 
                     b.Navigation("Product");
+                });
+
+            modelBuilder.Entity("Repos.Models.ProductPublishers", b =>
+                {
+                    b.HasOne("Repos.Models.Products", "Product")
+                        .WithMany()
+                        .HasForeignKey("ProductId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.HasOne("Repos.Models.Publishers", "Publisher")
+                        .WithMany()
+                        .HasForeignKey("PublisherId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Product");
+
+                    b.Navigation("Publisher");
                 });
 
             modelBuilder.Entity("Repos.Models.ProductSystemRequirements", b =>

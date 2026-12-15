@@ -58,4 +58,8 @@ public partial class Products
     public Guid? DeveloperId { get; set; }
 
     public virtual Developers Developer { get; set; }
+
+    public virtual ICollection<Developers> Developers { get; set; } = new List<Developers>();
+
+    public virtual ICollection<Publishers> Publishers { get; set; } = new List<Publishers>();
 }

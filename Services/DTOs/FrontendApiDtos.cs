@@ -157,6 +157,16 @@ public class AdminProductDetailResponse
     public int Stock { get; set; }
     public Guid? PublisherId { get; set; }
     public Guid? DeveloperId { get; set; }
+    /// <summary>
+    /// All developer IDs currently associated with the product, ordered by name.
+    /// Populated from the ProductDevelopers junction table for multi-select UIs.
+    /// </summary>
+    public List<Guid> DeveloperIds { get; set; } = new();
+    /// <summary>
+    /// All publisher IDs currently associated with the product, ordered by name.
+    /// Populated from the ProductPublishers junction table for multi-select UIs.
+    /// </summary>
+    public List<Guid> PublisherIds { get; set; } = new();
     public AdminProductMetadataResponse Metadata { get; set; } = new();
     public AdminProductSystemRequirementsResponse SystemRequirements { get; set; } = new();
     public List<AdminProductImageResponse> Images { get; set; } = new();
@@ -199,6 +209,17 @@ public class AdminProductUpsertRequest
     public List<Guid> CategoryIds { get; set; } = new();
     public Guid? CategoryId { get; set; }
     public List<Guid> TagIds { get; set; } = new();
+    /// <summary>
+    /// Authoritative developer selection. When omitted (null) the legacy
+    /// <see cref="DeveloperId"/> scalar is used instead, so the current
+    /// single-select frontend keeps working until it is migrated.
+    /// </summary>
+    public List<Guid>? DeveloperIds { get; set; }
+    /// <summary>
+    /// Authoritative publisher selection. When omitted (null) the legacy
+    /// <see cref="PublisherId"/> scalar is used instead.
+    /// </summary>
+    public List<Guid>? PublisherIds { get; set; }
     public Guid? PublisherId { get; set; }
     public Guid? DeveloperId { get; set; }
     public AdminProductMetadataRequest Metadata { get; set; } = new();

@@ -41,6 +41,8 @@ public class AdminProductService : IAdminProductService
             .Include(p => p.ProductMetadatas)
             .Include(p => p.Publisher)
             .Include(p => p.Developer)
+            .Include(p => p.Developers)
+            .Include(p => p.Publishers)
             .Include(p => p.Category)
             .Include(p => p.SteamKeys)
             .AsQueryable();
@@ -58,6 +60,8 @@ public class AdminProductService : IAdminProductService
                 (p.Slug != null && EF.Functions.Like(p.Slug.ToLower(), $"%{searchTerm}%")) ||
                 (p.Publisher != null && p.Publisher.Name != null && EF.Functions.Like(p.Publisher.Name.ToLower(), $"%{searchTerm}%")) ||
                 (p.Developer != null && p.Developer.Name != null && EF.Functions.Like(p.Developer.Name.ToLower(), $"%{searchTerm}%")) ||
+                p.Publishers.Any(u => EF.Functions.Like(u.Name.ToLower(), $"%{searchTerm}%")) ||
+                p.Developers.Any(d => EF.Functions.Like(d.Name.ToLower(), $"%{searchTerm}%")) ||
                 (p.ProductMetadatas != null &&
                     ((p.ProductMetadatas.Developer != null && EF.Functions.Like(p.ProductMetadatas.Developer.ToLower(), $"%{searchTerm}%")) ||
                      (p.ProductMetadatas.Publisher != null && EF.Functions.Like(p.ProductMetadatas.Publisher.ToLower(), $"%{searchTerm}%")))));
@@ -97,13 +101,9 @@ public class AdminProductService : IAdminProductService
                 Id = x.Product.Id,
                 Name = x.Product.Name,
                 Slug = x.Product.Slug,
-                DeveloperName = x.Product.Developer?.Name ?? x.Product.ProductMetadatas?.Developer ?? string.Empty,
-                PublisherName = x.Product.Publisher?.Name ?? x.Product.ProductMetadatas?.Publisher ?? string.Empty,
-                Subtitle = string.Join(" - ", new[]
-                {
-                    x.Product.Developer?.Name ?? x.Product.ProductMetadatas?.Developer,
-                    x.Product.Publisher?.Name ?? x.Product.ProductMetadatas?.Publisher
-                }.Where(value => !string.IsNullOrWhiteSpace(value))),
+                DeveloperName = BuildJoinedNames(x.Product.Developers.Select(d => d.Name), x.Product.Developer?.Name, x.Product.ProductMetadatas?.Developer),
+                PublisherName = BuildJoinedNames(x.Product.Publishers.Select(u => u.Name), x.Product.Publisher?.Name, x.Product.ProductMetadatas?.Publisher),
+                Subtitle = BuildSubtitle(x.Product),
                 Price = x.Product.Price,
                 FinalPrice = x.Product.Discount != null && x.Product.Discount.StartDate <= now && x.Product.Discount.EndDate >= now
                     ? Math.Round(x.Product.Price * (1 - (x.Product.Discount.Percentage / 100m)), 0, MidpointRounding.AwayFromZero)
@@ -155,6 +155,8 @@ public class AdminProductService : IAdminProductService
             .Include(p => p.ProductMetadatas)
             .Include(p => p.Publisher)
             .Include(p => p.Developer)
+            .Include(p => p.Developers)
+            .Include(p => p.Publishers)
             .Include(p => p.SteamKeys)
             .Where(p => p.IsDeleted)
             .AsQueryable();
@@ -178,13 +180,9 @@ public class AdminProductService : IAdminProductService
                 Id = x.Product.Id,
                 Name = x.Product.Name,
                 Slug = x.Product.Slug,
-                DeveloperName = x.Product.Developer?.Name ?? x.Product.ProductMetadatas?.Developer ?? string.Empty,
-                PublisherName = x.Product.Publisher?.Name ?? x.Product.ProductMetadatas?.Publisher ?? string.Empty,
-                Subtitle = string.Join(" - ", new[]
-                {
-                    x.Product.Developer?.Name ?? x.Product.ProductMetadatas?.Developer,
-                    x.Product.Publisher?.Name ?? x.Product.ProductMetadatas?.Publisher
-                }.Where(value => !string.IsNullOrWhiteSpace(value))),
+                DeveloperName = BuildJoinedNames(x.Product.Developers.Select(d => d.Name), x.Product.Developer?.Name, x.Product.ProductMetadatas?.Developer),
+                PublisherName = BuildJoinedNames(x.Product.Publishers.Select(u => u.Name), x.Product.Publisher?.Name, x.Product.ProductMetadatas?.Publisher),
+                Subtitle = BuildSubtitle(x.Product),
                 Price = x.Product.Price,
                 FinalPrice = x.Product.Discount != null && x.Product.Discount.StartDate <= now && x.Product.Discount.EndDate >= now
                     ? Math.Round(x.Product.Price * (1 - (x.Product.Discount.Percentage / 100m)), 0, MidpointRounding.AwayFromZero)
@@ -232,6 +230,8 @@ public class AdminProductService : IAdminProductService
             .Include(p => p.Discount)
             .Include(p => p.Publisher)
             .Include(p => p.Developer)
+            .Include(p => p.Developers)
+            .Include(p => p.Publishers)
             .Include(p => p.SteamKeys)
             .FirstOrDefaultAsync(p => p.Id == id, cancellationToken);
 
@@ -260,6 +260,15 @@ public class AdminProductService : IAdminProductService
             Stock = computedStock,
             PublisherId = product.PublisherId,
             DeveloperId = product.DeveloperId,
+            // Full selections for a future multi-select, ordered by name.
+            DeveloperIds = product.Developers
+                .OrderBy(d => d.Name, StringComparer.OrdinalIgnoreCase)
+                .Select(d => d.Id)
+                .ToList(),
+            PublisherIds = product.Publishers
+                .OrderBy(u => u.Name, StringComparer.OrdinalIgnoreCase)
+                .Select(u => u.Id)
+                .ToList(),
             Metadata = new AdminProductMetadataResponse
             {
                 Publisher = product.ProductMetadatas?.Publisher ?? string.Empty,
@@ -323,6 +332,10 @@ public class AdminProductService : IAdminProductService
         var now = DateTime.UtcNow;
         var slug = request.Slug ?? GenerateSlug(request.Name);
 
+        // Resolve and validate the multi-value selections before any writes.
+        var developers = await ResolveDevelopersAsync(request, cancellationToken);
+        var publishers = await ResolvePublishersAsync(request, cancellationToken);
+
         var product = new Products
         {
             Id = Guid.NewGuid(),
@@ -334,9 +347,21 @@ public class AdminProductService : IAdminProductService
             IsDeleted = false,
             CreatedAt = now,
             UpdatedAt = now,
-            PublisherId = request.PublisherId,
-            DeveloperId = request.DeveloperId
+            // Temporary compatibility scalars: the deterministic representative
+            // of the authoritative junction selection (see PickRepresentative).
+            PublisherId = PickRepresentative(publishers),
+            DeveloperId = PickRepresentative(developers)
         };
+
+        foreach (var developer in developers)
+        {
+            product.Developers.Add(developer);
+        }
+
+        foreach (var publisher in publishers)
+        {
+            product.Publishers.Add(publisher);
+        }
 
         _dbContext.Products.Add(product);
 
@@ -467,6 +492,8 @@ public class AdminProductService : IAdminProductService
             .Include(p => p.Category)
             .Include(p => p.Tag)
             .Include(p => p.Discount)
+            .Include(p => p.Developers)
+            .Include(p => p.Publishers)
             .FirstOrDefaultAsync(p => p.Id == id, cancellationToken);
 
         if (product is null)
@@ -474,13 +501,32 @@ public class AdminProductService : IAdminProductService
             throw new KeyNotFoundException("Product not found.");
         }
 
+        // Resolve and validate before mutating anything.
+        var developers = await ResolveDevelopersAsync(request, cancellationToken);
+        var publishers = await ResolvePublishersAsync(request, cancellationToken);
+
         product.Name = request.Name;
         product.Slug = request.Slug ?? product.Slug;
         product.Description = request.Description;
         product.Price = request.Price;
         product.UpdatedAt = now;
-        product.PublisherId = request.PublisherId;
-        product.DeveloperId = request.DeveloperId;
+
+        // Replace the association set exactly as submitted (adds and removes).
+        product.Developers.Clear();
+        foreach (var developer in developers)
+        {
+            product.Developers.Add(developer);
+        }
+
+        product.Publishers.Clear();
+        foreach (var publisher in publishers)
+        {
+            product.Publishers.Add(publisher);
+        }
+
+        // Keep the legacy scalars consistent with the authoritative selection.
+        product.DeveloperId = PickRepresentative(developers);
+        product.PublisherId = PickRepresentative(publishers);
 
         if (product.ProductMetadatas != null && request.Metadata != null)
         {
@@ -915,6 +961,103 @@ public class AdminProductService : IAdminProductService
         return slug + "-" + Guid.NewGuid().ToString("N").Substring(0, 6);
     }
 
+    /// <summary>
+    /// Resolves the submitted developer selection to entities, ordered by name.
+    /// <para>
+    /// <c>DeveloperIds</c> is authoritative when present. When it is null the
+    /// legacy scalar <c>DeveloperId</c> is used, so the existing single-select
+    /// frontend keeps working. At least one developer is required.
+    /// </para>
+    /// </summary>
+    private async Task<List<Developers>> ResolveDevelopersAsync(AdminProductUpsertRequest request, CancellationToken cancellationToken)
+    {
+        var ids = request.DeveloperIds is not null
+            ? request.DeveloperIds
+            : request.DeveloperId.HasValue
+                ? new List<Guid> { request.DeveloperId.Value }
+                : new List<Guid>();
+
+        if (ids.Count == 0)
+        {
+            throw new ApiException(400, "At least one developer is required.");
+        }
+
+        if (ids.Any(id => id == Guid.Empty))
+        {
+            throw new ApiException(400, "One or more developer IDs are invalid.");
+        }
+
+        if (ids.Distinct().Count() != ids.Count)
+        {
+            throw new ApiException(400, "Duplicate developer IDs are not allowed.");
+        }
+
+        var developers = await _dbContext.Developers
+            .Where(d => ids.Contains(d.Id))
+            .ToListAsync(cancellationToken);
+
+        if (developers.Count != ids.Count)
+        {
+            throw new ApiException(400, "One or more developer IDs do not exist.");
+        }
+
+        return developers.OrderBy(d => d.Name, StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    /// <summary>
+    /// Resolves the submitted publisher selection to entities, ordered by name.
+    /// Mirrors <see cref="ResolveDevelopersAsync"/>.
+    /// </summary>
+    private async Task<List<Publishers>> ResolvePublishersAsync(AdminProductUpsertRequest request, CancellationToken cancellationToken)
+    {
+        var ids = request.PublisherIds is not null
+            ? request.PublisherIds
+            : request.PublisherId.HasValue
+                ? new List<Guid> { request.PublisherId.Value }
+                : new List<Guid>();
+
+        if (ids.Count == 0)
+        {
+            throw new ApiException(400, "At least one publisher is required.");
+        }
+
+        if (ids.Any(id => id == Guid.Empty))
+        {
+            throw new ApiException(400, "One or more publisher IDs are invalid.");
+        }
+
+        if (ids.Distinct().Count() != ids.Count)
+        {
+            throw new ApiException(400, "Duplicate publisher IDs are not allowed.");
+        }
+
+        var publishers = await _dbContext.Publishers
+            .Where(u => ids.Contains(u.Id))
+            .ToListAsync(cancellationToken);
+
+        if (publishers.Count != ids.Count)
+        {
+            throw new ApiException(400, "One or more publisher IDs do not exist.");
+        }
+
+        return publishers.OrderBy(u => u.Name, StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    /// <summary>
+    /// Temporary compatibility value for the legacy scalar column.
+    /// <para>
+    /// There is no primary developer/publisher concept. The scalar is set to the
+    /// alphabetically first name of the selection, which is stable and
+    /// independent of the submitted collection order. The junction table remains
+    /// authoritative; this value exists only for consumers not yet migrated.
+    /// </para>
+    /// </summary>
+    private static Guid? PickRepresentative(IReadOnlyList<Developers> ordered) =>
+        ordered.Count == 0 ? null : ordered[0].Id;
+
+    private static Guid? PickRepresentative(IReadOnlyList<Publishers> ordered) =>
+        ordered.Count == 0 ? null : ordered[0].Id;
+
     private static DateTime? NormalizeToUtc(DateTime? value)
     {
         if (!value.HasValue)
@@ -924,5 +1067,43 @@ public class AdminProductService : IAdminProductService
             return value.Value;
 
         return DateTime.SpecifyKind(value.Value, DateTimeKind.Utc);
+    }
+
+    /// <summary>
+    /// Joins the many-to-many names for a product into a single display string.
+    /// The junction table is the source of truth; the legacy scalar name and the
+    /// metadata string are used only when no association exists, so the admin
+    /// list keeps its previous fallback behaviour during the transition.
+    /// </summary>
+    private static string BuildJoinedNames(IEnumerable<string> manyToManyNames, params string?[] legacyFallbacks)
+    {
+        var names = manyToManyNames
+            .Where(name => !string.IsNullOrWhiteSpace(name))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(name => name, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (names.Count > 0)
+        {
+            return string.Join(", ", names);
+        }
+
+        return legacyFallbacks
+            .FirstOrDefault(value => !string.IsNullOrWhiteSpace(value))
+            ?? string.Empty;
+    }
+
+    /// <summary>
+    /// Reproduces the original "Developer - Publisher" subtitle from the
+    /// many-to-many relationships, so the admin list never degrades to a dash
+    /// just because the legacy scalar columns are being phased out.
+    /// </summary>
+    private static string BuildSubtitle(Products product)
+    {
+        var developer = BuildJoinedNames(product.Developers.Select(d => d.Name), product.Developer?.Name, product.ProductMetadatas?.Developer);
+        var publisher = BuildJoinedNames(product.Publishers.Select(u => u.Name), product.Publisher?.Name, product.ProductMetadatas?.Publisher);
+
+        return string.Join(" - ", new[] { developer, publisher }
+            .Where(value => !string.IsNullOrWhiteSpace(value)));
     }
 }

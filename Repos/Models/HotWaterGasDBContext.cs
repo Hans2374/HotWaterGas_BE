@@ -52,6 +52,10 @@ public partial class HotWaterGasDBContext : DbContext, IDataProtectionKeyContext
 
     public virtual DbSet<Publishers> Publishers { get; set; }
 
+    public virtual DbSet<ProductDevelopers> ProductDevelopers { get; set; }
+
+    public virtual DbSet<ProductPublishers> ProductPublishers { get; set; }
+
     public virtual DbSet<Reviews> Reviews { get; set; }
 
     public virtual DbSet<Roles> Roles { get; set; }
@@ -291,6 +295,18 @@ public partial class HotWaterGasDBContext : DbContext, IDataProtectionKeyContext
             entity.HasOne(d => d.Developer).WithMany(p => p.Products)
                 .HasForeignKey(d => d.DeveloperId)
                 .OnDelete(DeleteBehavior.SetNull);
+
+            entity.HasMany(d => d.Developers).WithMany(p => p.Product)
+                .UsingEntity<ProductDevelopers>(
+                    j => j.HasOne(pd => pd.Developer).WithMany().HasForeignKey(pd => pd.DeveloperId),
+                    j => j.HasOne(pd => pd.Product).WithMany().HasForeignKey(pd => pd.ProductId),
+                    j => j.HasKey(pd => new { pd.ProductId, pd.DeveloperId }));
+
+            entity.HasMany(d => d.Publishers).WithMany(p => p.Product)
+                .UsingEntity<ProductPublishers>(
+                    j => j.HasOne(pp => pp.Publisher).WithMany().HasForeignKey(pp => pp.PublisherId),
+                    j => j.HasOne(pp => pp.Product).WithMany().HasForeignKey(pp => pp.ProductId),
+                    j => j.HasKey(pp => new { pp.ProductId, pp.PublisherId }));
         });
 
         modelBuilder.Entity<Reviews>(entity =>

@@ -33,12 +33,14 @@ public class ProductCatalogService : IProductCatalogService
 
         if (query.PublisherId.HasValue)
         {
-            productsQuery = productsQuery.Where(p => p.PublisherId == query.PublisherId.Value);
+            // Junction-table query: a product matches when the publisher is
+            // associated with it. Any() avoids duplicate product rows.
+            productsQuery = productsQuery.Where(p => p.Publishers.Any(u => u.Id == query.PublisherId.Value));
         }
 
         if (query.DeveloperId.HasValue)
         {
-            productsQuery = productsQuery.Where(p => p.DeveloperId == query.DeveloperId.Value);
+            productsQuery = productsQuery.Where(p => p.Developers.Any(d => d.Id == query.DeveloperId.Value));
         }
 
         if (!string.IsNullOrWhiteSpace(query.Search))
@@ -289,6 +291,8 @@ public class ProductCatalogService : IProductCatalogService
             .Include(p => p.Discount)
             .Include(p => p.Publisher)
             .Include(p => p.Developer)
+            .Include(p => p.Developers)
+            .Include(p => p.Publishers)
             .Include(p => p.SteamKeys)
             .FirstOrDefaultAsync(p => !p.IsDeleted && p.Slug == slug, cancellationToken);
 
@@ -316,6 +320,20 @@ public class ProductCatalogService : IProductCatalogService
             Subtitle = product.Publisher?.Name ?? product.ProductMetadatas?.Publisher ?? string.Empty,
             Developer = product.Developer?.Name ?? product.ProductMetadatas?.Developer ?? string.Empty,
             Publisher = product.Publisher?.Name ?? product.ProductMetadatas?.Publisher ?? string.Empty,
+            // Read-path source of truth: the many-to-many join tables. The legacy
+            // scalar fields above are retained only for frontend compatibility.
+            Developers = product.Developers
+                .Select(d => d.Name)
+                .Where(name => !string.IsNullOrWhiteSpace(name))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(name => name, StringComparer.OrdinalIgnoreCase)
+                .ToList(),
+            Publishers = product.Publishers
+                .Select(p => p.Name)
+                .Where(name => !string.IsNullOrWhiteSpace(name))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(name => name, StringComparer.OrdinalIgnoreCase)
+                .ToList(),
             Rating = product.Reviews.Count == 0 ? 0 : decimal.Round((decimal)product.Reviews.Average(r => r.Rating), 1),
             SoldCount = product.OrderItems.Sum(oi => oi.Quantity),
             HasStock = computedStock > 0,

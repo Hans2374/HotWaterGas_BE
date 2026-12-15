@@ -22,4 +22,6 @@ public partial class Publishers
     public DateTime UpdatedAt { get; set; }
 
     public virtual ICollection<Products> Products { get; set; } = new List<Products>();
+
+    public virtual ICollection<Products> Product { get; set; } = new List<Products>();
 }

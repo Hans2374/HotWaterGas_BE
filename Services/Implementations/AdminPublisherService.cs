@@ -289,11 +289,17 @@ public class AdminPublisherService : IAdminPublisherService
     {
         if (publisherIds.Count == 0) return new Dictionary<Guid, int>();
 
-        var results = await _dbContext.Products
+        var results = await _dbContext.ProductPublishers
             .AsNoTracking()
-            .Where(p => p.PublisherId.HasValue && publisherIds.Contains(p.PublisherId.Value))
-            .GroupBy(p => p.PublisherId!.Value)
-            .Select(g => new { PublisherId = g.Key, Count = g.Count() })
+            .Where(pp => publisherIds.Contains(pp.PublisherId))
+            .GroupBy(pp => pp.PublisherId)
+            .Select(g => new
+            {
+                PublisherId = g.Key,
+                // Distinct so a product is counted once per publisher even if
+                // the junction table ever holds more than one row per pair.
+                Count = g.Select(pp => pp.ProductId).Distinct().Count()
+            })
             .ToListAsync(cancellationToken);
 
         return results.ToDictionary(r => r.PublisherId, r => r.Count);
@@ -301,8 +307,8 @@ public class AdminPublisherService : IAdminPublisherService
 
     private async Task<int> CountProductsForPublisherAsync(Guid publisherId, CancellationToken cancellationToken)
     {
-        return await _dbContext.Products
+        return await _dbContext.ProductPublishers
             .AsNoTracking()
-            .CountAsync(p => p.PublisherId == publisherId, cancellationToken);
+            .CountAsync(pp => pp.PublisherId == publisherId, cancellationToken);
     }
 }

@@ -115,6 +115,16 @@ public class ProductDetailResponse
     public string Subtitle { get; set; } = string.Empty;
     public string Developer { get; set; } = string.Empty;
     public string Publisher { get; set; } = string.Empty;
+    /// <summary>
+    /// All developer names associated with the product, alphabetically sorted
+    /// and de-duplicated. Empty when the product has no developer associations.
+    /// </summary>
+    public List<string> Developers { get; set; } = new();
+    /// <summary>
+    /// All publisher names associated with the product, alphabetically sorted
+    /// and de-duplicated. Empty when the product has no publisher associations.
+    /// </summary>
+    public List<string> Publishers { get; set; } = new();
     public decimal Rating { get; set; }
     public int SoldCount { get; set; }
     public bool HasStock { get; set; }
