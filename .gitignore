@@ -42,6 +42,7 @@ appsettings.*.local.json
 credentials.json
 secrets.json
 appsettings.*.secret*.json
+HotWaterGas_BE/DataProtectionKeys/
 
 # =============================================================================
 # Platform-specific files
